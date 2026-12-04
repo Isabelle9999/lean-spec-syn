@@ -1361,7 +1361,7 @@ def _loop_proof(spec, func, project_dir, llm, lean_checker):
         return None
     unit = func if func in g.names else f"{g.crate}.{func}"
     if f"{unit}.body" not in g.names:
-        return None
+        return _rec_loop_proof(spec, func, project_dir, llm, lean_checker, g, unit)
     if _lean_mod.loop_state_type(g.def_text(unit) or "") is None:  # try_loop could not state the proof: ask nothing
         return None
     text = llm._ask(
@@ -1392,6 +1392,38 @@ def _loop_proof(spec, func, project_dir, llm, lean_checker):
         return None
     pr = lean_checker.try_loop(spec["stmt"], func, project_dir, answer["measure"], answer["invariant"],
                                candidate_id=spec["name"])
+    return pr if pr.proved else None
+
+
+def _rec_loop_proof(spec, func, project_dir, llm, lean_checker, g, unit):
+    """a recursive function's spec (a loop Aeneas wrote as a `partial_fixpoint` function
+    among them) as a recursive theorem, lean.try_rec_loop: first with the measures its
+    binders give, then, if that fails, with one the LLM gives (the tool checks a measure
+    but cannot always read it off)."""
+    text = g.def_text(unit) or ""
+    if "partial_fixpoint" not in text or not g.recursive(unit):
+        return None
+    pr = lean_checker.try_rec_loop(spec["stmt"], func, project_dir, candidate_id=spec["name"])
+    if pr.proved or not llm:
+        return pr if pr.proved else None
+    answer = llm._ask(
+        f"This Lean 4 theorem about a recursive function (a Rust loop or recursion, translated by Aeneas) "
+        f"is not proved yet:\n  theorem {spec['name']} : {spec['stmt']}\n\n"
+        + (f"Its helper definitions:\n{spec['helpers']}\n\n" if spec.get("helpers") else "") +
+        f"The function:\n{text}\n\n"
+        "Aeneas proves it as a recursive theorem whose binders are the statement's ∀ variables, with "
+        "`termination_by M`: M is a natural number, written in those variables, that gets smaller at every "
+        "recursive call (for a loop over `iter : Range Usize` it is `iter.end.val - iter.start.val`).\n"
+        'Return only JSON: {"measure": "..."}') or ""
+    m = re.search(r"\{[^{}]*\}", answer)
+    try:
+        measure = json.loads(m.group(0)).get("measure") if m else None
+    except json.JSONDecodeError:
+        measure = None
+    if not isinstance(measure, str) or not measure.strip():
+        return None
+    pr = lean_checker.try_rec_loop(spec["stmt"], func, project_dir, measures=(measure.strip(),),
+                                   guess=False, candidate_id=spec["name"])
     return pr if pr.proved else None
 
 

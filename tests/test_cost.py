@@ -523,6 +523,108 @@ class _SketchLLM:
         return "by\n" + "".join(f"  have h{i} : {i} = {i} := sorry\n" for i in range(4)) + "  simp_all"
 
 
+def run_static_rec_loop():
+    print("=== static: a recursive loop proved as a recursive theorem ===")
+    import io
+    import contextlib
+    import lean
+    import lean_server
+    import lss_config
+    import callgraph
+    import synth
+
+    stmt = ("∀ (iter : core.ops.range.Range Std.Usize) (r : Std.Array Std.U64 4#usize), ∀ (k : Std.Usize), "
+            "iter.end.val = 4 → k.val ≤ 7 → C.f iter r k ⦃ r' => True ⦄")
+    binders, rest, ok = lean.stmt_binders(stmt)
+    check("a statement's leading binders over every ∀, with their types, and its body",
+          ok and binders == [("iter", "core.ops.range.Range Std.Usize"), ("r", "Std.Array Std.U64 4#usize"),
+                             ("k", "Std.Usize")] and rest.startswith("iter.end.val = 4 →"), f"{binders} {rest}")
+    check("measures read off the binders: a Range's end minus start, a bounded scalar's bound minus it",
+          lean.loop_measures(binders, rest) == ["iter.end.val - iter.start.val", "7 - k.val"],
+          str(lean.loop_measures(binders, rest)))
+    check("a binder that cannot be read leaves the statement unsplit", not lean.stmt_binders("∀ (x : Nat) y")[2])
+
+    class Rec(_UnitGraph):
+        names = {"C.f"}
+
+        def def_text(self, n):
+            return ("def C.f (iter : core.ops.range.Range Std.Usize) (r : Std.Array Std.U64 4#usize) (k : Std.Usize) :=\n"
+                    "  do let (o, iter1) ← core.iter.range.IteratorRange.next core.iter.range.StepUsize iter\n"
+                    "  C.f iter1 r k\npartial_fixpoint")
+
+        def recursive(self, n):
+            return True
+
+    def run(reply, graph=None, **kw):
+        checker = lean.LeanChecker()
+        state = {"ok": True, "env": 3, "admitted": [], "active": {}, "restarts": 0}
+        setattr(checker, "_aeneas_env_for", lambda project_dir: state)
+        fake = FakeServer(reply)
+        with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: graph or Rec()),
+                   (lss_config, "proof_cfg", _proof_cfg(rust_hammer=False))), contextlib.redirect_stdout(io.StringIO()):
+            pr = checker.try_rec_loop(stmt, "f", "/crate", **kw)
+        return pr, [x["code"].replace("\\n", "\n") for x in fake.sent], state
+
+    pr, sent, _ = run(lambda code: _verdict_line("_aeneas_r", False, "elab", ()).replace('"detail": ""',
+                                                                                       '"detail": "failed to prove termination"'))
+    first = sent[0] if sent else ""
+    check("the binders go before the colon and a Range loop steps its next, then splits on start < end",
+          "theorem _aeneas_r (iter : core.ops.range.Range Std.Usize) (r : Std.Array Std.U64 4#usize) (k : Std.Usize) : "
+          "iter.end.val = 4 →" in first and "step as ⟨o, iter1, h_next, h_end1⟩" in first
+          and "by_cases hlt : iter.start.val < iter.end.val" in first and "all_goals rw [h_o]" in first, first[:600])
+    check("the closers read l[i] as l[i]! and keep the getD and getElem!_pos rewrites off",
+          "simp_lists [*]" in first and "(agrind; done)" in first and "-List.getElem!_eq_getElem?_getD" in first
+          and "-getElem!_pos" in first and "all_goals (try simp)" not in first, first[-600:])
+    ends = [c.rsplit(":= by", 1)[-1].split("\ntermination_by", 1)[-1] if "termination_by" in c else "" for c in sent]
+    check("each measure is tried with scalar_decr_tac, then agrind, then Lean finds one; both shapes",
+          len(sent) == 2 * (2 * 2 + 1) and ends[0].startswith(" iter.end.val - iter.start.val\ndecreasing_by all_goals scalar_decr_tac")
+          and ends[1].startswith(" iter.end.val - iter.start.val\ndecreasing_by all_goals (decreasing_by_preprocess; agrind)")
+          and ends[2].startswith(" 7 - k.val") and ends[4] == "", str(ends)[:500])
+    pr, sent, _ = run(lambda code: _verdict_line("_aeneas_r", False, "elab"))
+    check("when the body fails, the other measures are not tried", len(sent) == 2, str(len(sent)))
+
+    def wins(code):
+        return _verdict_line("lss_admitted_0", True) if "name:lss_admitted_0 " in code else _verdict_line("_aeneas_r", True)
+    pr, sent, state = run(wins)
+    admit = next((c for c in sent if "name:lss_admitted_0 " in c), "")
+    check("a proof found is admitted as the same recursive theorem, binders before the colon, with its measure",
+          pr.proved and pr.method == "aeneas:r" and "theorem lss_admitted_0 (iter : core.ops.range.Range Std.Usize)" in admit
+          and "termination_by iter.end.val - iter.start.val" in admit and "lss_register_step lss_admitted_0" in admit
+          and state["admitted"] and state["admitted"][0][1] == stmt, admit[:300])
+
+    class NotRec(Rec):
+        def def_text(self, n):
+            return "def C.f (x : Std.U32) := ok x"
+    pr, sent, _ = run(wins, NotRec())
+    check("a function that is not a recursive partial_fixpoint one is not tried this way", not pr.proved and not sent)
+
+    # synth: the measures read off the binders first; one LLM request only when they fail
+    class _Checker:
+        def __init__(self, prove_with):
+            self.calls, self.prove_with = [], prove_with
+
+        def try_rec_loop(self, stmt, func, project_dir, measures=(), guess=True, candidate_id=None):
+            self.calls.append((tuple(measures), guess))
+            return lean.ProofResult(proved=self.prove_with in ("guess" if guess else "", *measures), method="aeneas:r", error="")
+
+    class _LLM:
+        def __init__(self):
+            self.asked = 0
+
+        def _ask(self, prompt):
+            self.asked += 1
+            return '{"measure": "n.val"}'
+    spec = {"name": "s", "stmt": stmt}
+    for prove_with, want_calls, want_asked, title in (
+            ("guess", [((), True)], 0, "a measure read off the binders needs no LLM request"),
+            ("n.val", [((), True), (("n.val",), False)], 1,
+             "when those fail, one LLM request for a measure, tried alone")):
+        chk, llm = _Checker(prove_with), _LLM()
+        with Patch((callgraph, "for_project", lambda p: Rec())):
+            pr = synth._loop_proof(spec, "f", "/crate", llm, chk)
+        check(title, pr is not None and pr.proved and chk.calls == want_calls and llm.asked == want_asked,
+              f"{chk.calls} {llm.asked}")
+
 def run_static_budgets():
     print("=== static: one time budget per split ===")
     import time
@@ -813,6 +915,7 @@ if static:
     run_static_hammer_closer()
     run_static_attempts()
     run_static_loop()
+    run_static_rec_loop()
     run_static_budgets()
     run_static_context()
     run_static_report()

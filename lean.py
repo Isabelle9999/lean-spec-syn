@@ -223,6 +223,19 @@ AENEAS_GLOBALS = "\n  try simp only [global_simps] at *"
 # grind takes `r = a` bit by bit (U32.bv_eq_imp_eq is a grind ext lemma) and fails where
 # `r.val = a.val` closes
 AENEAS_VALUES = "\n  all_goals (try simp only [Aeneas.Std.UScalar.eq_equiv, Aeneas.Std.IScalar.eq_equiv])"
+# closers for a recursive loop's goals, in Aeneas's tactic-guide order
+# (documentation/skills/aeneas-tactics-quickref): `l[i]` read as `l[i]!` at *, then
+# simp_lists [*], then agrind, grind, scalar_tac. the plain `simp` of AENEAS_CLOSE rewrites
+# `r[x]!` to `(↑r)[x]?.getD default` (List.getElem!_eq_getElem?_getD) and the loop's own
+# hypothesis, stated with `r[x]!`, no longer matches; Aeneas switches that lemma and
+# getElem!_pos off for the same reason (Tactic/Setup.lean, #setup_aeneas_simps)
+_GETELEM = "-List.getElem!_eq_getElem?_getD, -getElem!_pos, List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq"
+LOOP_CLOSE = ("all_goals (try simp only [List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq] at *)\n  "
+              "all_goals (try simp_lists [*])\n  all_goals (try split_conjs)\n  all_goals first | (agrind; done) "
+              f"| (grind; done) | (scalar_tac; done) | (simp_all [{_GETELEM}]; done)")
+# what a recursive call's measure drops by, tried in this order (SymCrypt's own loop proofs:
+# scalar_decr_tac 33 times, agrind 9); none means Lean's own decreasing_by
+DECREASING = ("\ndecreasing_by all_goals scalar_decr_tac", "\ndecreasing_by all_goals (decreasing_by_preprocess; agrind)")
 _ENUM_DECL = re.compile(r"^inductive\s+([\w.]+)\s+where\n((?:\s*\|[^\n]*\n?)+)", re.MULTILINE)
 
 
@@ -801,7 +814,11 @@ class LeanChecker:
         heartbeats, timeout = _aeneas_budget(tactic)
         server = _lean_server.get_server(aeneas_dir)
         hide, restore = self._own_step(state, unit)
-        text = (hide + proof_check_call(f"theorem {name} : {stmt} := by\n  {tactic}", name, heartbeats) +
+        head = f"theorem {name} : {stmt}"
+        if "\ntermination_by" in tactic:  # a recursive theorem (try_rec_loop): its binders before the colon
+            binders, rest, _ = stmt_binders(stmt)
+            head = f"theorem {name} {' '.join(f'({n} : {t})' for n, t in binders)} : {rest}"
+        text = (hide + proof_check_call(f"{head} := by\n  {tactic}", name, heartbeats) +
                 restore + f"\nlss_register_step {name}")
         r = server.check(text, timeout=timeout, env=state["env"])
         self.lean_calls += 1
@@ -950,6 +967,57 @@ class LeanChecker:
         if v.get("ok"):
             return self._aeneas_proved(rust_project_dir, g, unit, candidate_stmt, "o", tactic, v)
         return ProofResult(proved=False, method="", error=(v.get("detail") or "")[:300])
+
+    @events.layer("aeneas")
+    def try_rec_loop(self, candidate_stmt, func_name, rust_project_dir, measures=(), guess=True, candidate_id=None):
+        """a spec of a recursive function, a loop Aeneas wrote as one (`partial_fixpoint`)
+        included, as a recursive theorem: Aeneas's Pattern A (documentation/proof-strategies.md,
+        Loop Reasoning; tests/lean/Tutorial/Solutions.lean zero_loop_spec). the statement's
+        binders go before the colon so `termination_by` can name them; step* takes the
+        recursive call by the theorem itself. a loop over a Range steps its `next` and splits
+        on start < end first (the termination pitfall: a step at the top recursing before
+        the split). measures: read off the binders (loop_measures), then `measures`, then
+        none (Lean finds a structural one); `guess` False skips the first."""
+        g = _callgraph.for_project(rust_project_dir)
+        unit = func_name if func_name in g.names else f"{g.crate}.{func_name}"
+        text = g.def_text(unit) or ""
+        binders, rest, ok = stmt_binders(candidate_stmt)
+        if "partial_fixpoint" not in text or not g.recursive(unit) or not ok or not binders:
+            return ProofResult(proved=False, method="", error="not a recursive function this route can state")
+        state = self._aeneas_env_for(rust_project_dir)
+        if not state["ok"]:
+            return ProofResult(proved=False, method="", error=state["error"])
+        head = " ".join(f"({n} : {t})" for n, t in binders)
+        ranges = [n for n, t in binders if re.match(r"(?:Aeneas\.Std\.)?core\.ops\.range\.Range\b", t)]
+        shapes = []
+        if ranges and "core.iter.range.IteratorRange.next" in text:
+            x = ranges[0]
+            shapes.append(f"intros\n  unfold {func_name}\n  step as ⟨o, iter1, h_next, h_end1⟩\n"
+                          f"  by_cases hlt : {x}.start.val < {x}.end.val\n"
+                          "  all_goals simp only [hlt, ↓reduceIte, if_true, if_false, not_false_eq_true] at h_next\n"
+                          "  all_goals obtain ⟨h_o, h_start1⟩ := h_next\n  all_goals rw [h_o]\n  all_goals (try simp only)\n"
+                          f"  all_goals (try step*){AENEAS_SPLIT}{AENEAS_VALUES}\n  {LOOP_CLOSE}")
+        shapes.append(f"intros\n  unfold {func_name}{AENEAS_SPLIT}{AENEAS_VALUES}\n  {LOOP_CLOSE}")
+        ends = [f"\ntermination_by {m}{d}" for m in [*(loop_measures(binders, rest) if guess else []), *measures]
+                for d in DECREASING] + ([""] if guess else [])
+        heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
+        server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
+        hide, _ = self._own_step(state, unit)
+        last = ""
+        for shape in shapes:
+            for end in ends:
+                r = server.check(hide + proof_check_call(f"theorem _aeneas_r {head} : {rest} := by\n  {shape}{end}",
+                                                         "_aeneas_r", heartbeats), timeout=120, env=state["env"])
+                self.lean_calls += 1
+                v = parse_proof_verdicts((r.stdout or "") + (r.stderr or "")).get("_aeneas_r") or {}
+                events.emit("attempt", unit=func_name, candidate_id=candidate_id, label="r", stage=v.get("stage"),
+                            detail=(v.get("detail") or "")[:4000], axioms=v.get("axioms", []), termination=end.strip())
+                if v.get("ok"):
+                    return self._aeneas_proved(rust_project_dir, g, unit, candidate_stmt, "r", shape + end, v)
+                last = v.get("detail") or ""
+                if end and "termination" not in last and "decreasing" not in last:
+                    break  # the body failed, not the measure: another measure fails alike
+        return ProofResult(proved=False, method="", error=last[:300])
 
     @events.layer("aeneas")
     def try_loop(self, candidate_stmt, func_name, rust_project_dir, measure, invariant, candidate_id=None):
@@ -1138,25 +1206,50 @@ def binder_groups(text):
         i = j
 
 
-def stmt_binder_names(stmt):
-    """the names a statement's leading ∀ binders bind, in order, over every `∀ ... ,`."""
-    names, rest = [], stmt.strip()
+def stmt_binders(stmt):
+    """([(name, type)], rest, ok) of a statement's leading ∀ binders, over every
+    `∀ ... ,` (`_` for a binder written without a type); ok is False when a binder
+    could not be read, and rest is then not the statement's body."""
+    out, rest = [], stmt.strip()
     while rest.startswith("∀") or rest.startswith("forall"):
         rest = rest[1:] if rest.startswith("∀") else rest[len("forall"):]
         groups, rest = binder_groups(rest)
         if not groups:  # `∀ x y, ...` or `∀ x y : T, ...` without brackets
             m = re.match(r"\s*([^,(]+),", rest)
             if not m:
-                break
-            names += m.group(1).split(":", 1)[0].split()
+                return out, rest, False
+            names, _, ty = m.group(1).partition(":")
+            out += [(n, ty.strip() or "_") for n in names.split()]
             rest = rest[m.end():].strip()
             continue
-        names += [n for ns, _ in groups for n in ns]
+        out += [(n, t) for ns, t in groups for n in ns]
         rest = rest.lstrip()
         if not rest.startswith(","):
-            break
+            return out, rest, False
         rest = rest[1:].strip()
-    return names
+    return out, rest, True
+
+
+def loop_measures(binders, rest):
+    """natural numbers a recursive loop's arguments shrink by, read off its binders and
+    hypotheses: `x.end.val - x.start.val` for a Range `x` (through a StepBy's `iter` too),
+    `n - x.val` for a scalar `x` the statement bounds by `x.val ≤ n` or `x.val < n`
+    (the shapes of most of SymCrypt's own loop measures)."""
+    out = []
+    for n, t in binders:
+        if re.match(r"(?:Aeneas\.Std\.)?core\.ops\.range\.Range\b", t):
+            out.append(f"{n}.end.val - {n}.start.val")
+        elif re.match(r"(?:Aeneas\.Std\.)?core\.iter\.adapters\.step_by\.StepBy\s+\(?(?:Aeneas\.Std\.)?core\.ops\.range\.Range", t):
+            out.append(f"{n}.iter.end.val - {n}.iter.start.val")
+        else:
+            for m in re.finditer(rf"(?<![\w.]){re.escape(n)}\.val\s*(?:≤|<=|<)\s*(\d+|[A-Za-z_][\w.]*\.val)", rest):
+                out.append(f"{m.group(1)} - {n}.val")
+    return list(dict.fromkeys(out))
+
+
+def stmt_binder_names(stmt):
+    """the names a statement's leading ∀ binders bind, in order, over every `∀ ... ,`."""
+    return [n for n, _ in stmt_binders(stmt)[0]]
 
 
 def loop_state_type(def_text):
