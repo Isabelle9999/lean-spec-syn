@@ -548,7 +548,7 @@ def lssProveLaw (insts : Array Name) (ty : Expr) : TermElabM (Option String) := 
       -- positional (mkTheoremValEx): Aeneas makes `name` a keyword, so `{ name := .. }` does not parse
       addDecl (.thmDecl (mkTheoremValEx nm [] ty pf []))
       for a in ← collectAxioms nm do
-        if let some why := lssAxiomProblem a then return some why
+        if let some why := lssAxiomProblem (← getEnv) a then return some why
       return none
   catch e =>
     let why ← e.toMessageData.toString

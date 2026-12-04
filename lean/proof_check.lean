@@ -19,8 +19,9 @@
 -- what lean4checker runs): meta code inside a proof (`run_tac`, an elaborator) can
 -- add a declaration with debug.skipKernelTC set for itself, and the option above
 -- does not reach that. then `Lean.collectAxioms` (what `#print axioms` uses) must find only the three
--- standard axioms: sorryAx, `<decl>._native.*` (native_decide, decide +native,
--- bv_decide) and any declared axiom are rejected.
+-- standard axioms and axioms that only declare a type (lssAxiomProblem): sorryAx,
+-- `<decl>._native.*` (native_decide, decide +native, bv_decide) and any other declared
+-- axiom are rejected. the verdict lists every axiom found.
 --
 -- no Aeneas or Mathlib dependency (it needs only `Lean`, which both tracks
 -- import): part of the crate environment on the rust track (lean.py builds it in
@@ -66,12 +67,26 @@ open Lean in
 def lssAllowedAxioms : Array Name := #[``propext, ``Classical.choice, ``Quot.sound]
 
 open Lean in
-/-- why an axiom is not allowed, or `none` when it is. -/
-def lssAxiomProblem (n : Name) : Option String :=
+/-- a type that ends in a universe after its parameters (`Type`, `Type → Type`): an
+axiom of such a type only says that a type exists, which no type can contradict
+(`Type` has members), so it cannot make Lean prove `False`. -/
+def lssTypeFormer : Expr → Bool
+  | .forallE _ _ b _ => lssTypeFormer b
+  | .sort _ => true
+  | _ => false
+
+open Lean in
+/-- why an axiom is not allowed, or `none` when it is: the three standard ones, and an
+axiom that only declares a type (Aeneas models Rust's text formatter as
+`axiom core.fmt.Formatter : Type`, so every function that unwraps a `Result` depends on
+it). an axiom that states a fact, or a value of a type, is not allowed. -/
+def lssAxiomProblem (env : Environment) (n : Name) : Option String :=
   if lssAllowedAxioms.contains n then none
   else if n == ``sorryAx then some "sorry"
   else if n.components.contains `_native then some "native"
-  else some "axiom"
+  else match env.find? n with
+    | some (.axiomInfo ai) => if lssTypeFormer ai.type then none else some "axiom"
+    | _ => some "axiom"
 
 open Lean in
 def lssProofMsg (nm : Name) (ok : Bool) (stage detail : String) (axioms : Array Name) : MessageData :=
@@ -166,7 +181,8 @@ def lssCheckCmds (cmds : Array Syntax) (fullName : Name) (heartbeats : Option Na
     fail "replay" why
     return
   let axioms ← collectAxioms fullName
-  let bad := axioms.filterMap (fun a => (lssAxiomProblem a).map (fun why => s!"{a} ({why})"))
+  let env ← getEnv
+  let bad := axioms.filterMap (fun a => (lssAxiomProblem env a).map (fun why => s!"{a} ({why})"))
   if bad.size > 0 then
     fail "axioms" s!"not allowed: {bad.toList}" axioms
   else
@@ -246,7 +262,8 @@ elab "lss_define_helpers " src:str : command => do
     unless (← getEnv).contains n do
       setEnv env0
       throwError "LSS_HELPERS: no definition `{n}` was added"
-    let bad := (← collectAxioms n).filterMap (fun a => (lssAxiomProblem a).map (fun why => s!"{a} ({why})"))
+    let env ← getEnv
+    let bad := (← collectAxioms n).filterMap (fun a => (lssAxiomProblem env a).map (fun why => s!"{a} ({why})"))
     if bad.size > 0 then
       setEnv env0
       throwError "LSS_HELPERS: `{n}` depends on axioms that are not allowed: {bad.toList}"

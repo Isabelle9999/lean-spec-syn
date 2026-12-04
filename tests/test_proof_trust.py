@@ -94,6 +94,10 @@ CALLER_TACTIC = "lss_spec_form\nunfold records.order_pair\n" + CLOSERS
 # looks inside the callee: unfolds swap instead of using its spec
 CALLER_THROUGH_CALLEE = "lss_spec_form\nunfold records.order_pair\nunfold records.swap\n" + CLOSERS
 
+# the axioms the axiom cases depend on, declared outside the checked text
+PLANTED_AXIOMS = ("axiom PlantedTy : Type\naxiom PlantedF : Type → Type\naxiom planted_val : Nat\n"
+                  "axiom planted_fact : (1 : Nat) = 2\n")
+
 # a tactic that fails when either option the checker forces is not in force;
 # defined outside the checked text (the checker only accepts theorems).
 OPTION_PROBE = """
@@ -130,6 +134,17 @@ CHECKER_CASES = [
      "axiom planted_cheat : False\ntheorem planted_ax : 1 = 2 := planted_cheat.elim",
      "planted_ax", 0, False, "not_theorem", "Command.axiom"),
     ("#eval is rejected", "#eval 1", "planted_eval", 0, False, "not_theorem", "Command.eval"),
+    # axioms declared ahead of the checked text (PLANTED_AXIOMS): Aeneas declares Rust's
+    # text formatter `axiom core.fmt.Formatter : Type`, and a function that unwraps uses it
+    ("an axiom that only declares a type is allowed",
+     "theorem planted_tyax : Nonempty (PlantedTy → PlantedTy) := ⟨id⟩", "planted_tyax", 0, True, "ok", ""),
+    ("an axiom that declares a type former (Type → Type) is allowed",
+     "theorem planted_tyfun : Nonempty (PlantedF Nat → PlantedF Nat) := ⟨id⟩", "planted_tyfun", 0, True, "ok", ""),
+    ("an axiom that gives a value is rejected",
+     "theorem planted_valax : planted_val = planted_val := rfl", "planted_valax", 0, False, "axioms", "planted_val (axiom)"),
+    ("an axiom that states a fact is rejected",
+     "theorem planted_factax : (1 : Nat) = 2 := planted_fact", "planted_factax", 0, False, "axioms",
+     "planted_fact (axiom)"),
     ("helper theorems before the named one are allowed",
      "theorem planted_helper : 1 + 1 = 2 := rfl\ntheorem planted_main : 2 = 1 + 1 := planted_helper.symm",
      "planted_main", 0, True, "ok", ""),
@@ -199,8 +214,9 @@ def run_static():
           {"lssParseAll", "lssFirstError"} <= pc_defs, str(sorted(pc_defs)))
     check("wf_gate.lean defines nothing proof_check.lean defines (one env holds both)",
           not (pc_defs & gate_defs), str(sorted(pc_defs & gate_defs)))
-    check("allowed axioms are exactly propext, Classical.choice, Quot.sound",
-          "#[``propext, ``Classical.choice, ``Quot.sound]" in lean.proof_check_text())
+    check("allowed axioms are exactly propext, Classical.choice, Quot.sound, and axioms that only declare a type",
+          "#[``propext, ``Classical.choice, ``Quot.sound]" in lean.proof_check_text()
+          and "| some (.axiomInfo ai) => if lssTypeFormer ai.type then none" in lean.proof_check_text())
     pc = lean.proof_check_text()
     cmds = pc[pc.index("def lssCheckCmds"):pc.index("def lssParseText")]
     check("lss_check_proof replays what the text added through the kernel after elaborating, before the axiom audit",
@@ -532,7 +548,7 @@ def run_full():
     server = lean_server.get_server(proj, lss_config.server_cfg())
     check("server started", server._worker is not None)
 
-    text = "import Lean\n" + lean.proof_check_text() + OPTION_PROBE
+    text = "import Lean\n" + lean.proof_check_text() + OPTION_PROBE + PLANTED_AXIOMS
     text += "set_option debug.skipKernelTC true\nset_option Elab.async true\n"
     for _, theorems, name, hb, _, _, _ in CHECKER_CASES:
         text += _call(theorems, name, hb) + "\n"
