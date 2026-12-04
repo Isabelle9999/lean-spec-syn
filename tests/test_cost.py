@@ -344,11 +344,26 @@ def run_static_attempts():
     check("a loop's body is part of its loop, never a callee its proof is checked without",
           pr.proved and pr.modular is True and not pr.needs_callee_body and not any("lss_modular" in x["code"] for x in sent),
           f"{pr} {[x['code'][:60] for x in sent]}"[:400])
-    goal = '{"head":"Aeneas.Std.WP.spec","text":"⊢ (x :: l)[i] = y"}'
-    pr, _ = run(lambda code: f"warning: LSS_GOALS {goal}\n" + "error: grind failed\n"
-                + _verdict_line("_aeneas_a", False, "elab"), _UnitGraph())
+    goal = '{"head":"Aeneas.Std.WP.spec","text":"h : i < l.length\\n⊢ (x :: l)[i] = y"}'
+    import events
+    seen = []
+    with Patch((events, "emit", lambda kind, **f: seen.append((kind, f)))):
+        pr, _ = run(lambda code: f"warning: LSS_GOALS {goal}\n" + "error: grind failed\n"
+                    + _verdict_line("_aeneas_a", False, "elab").replace('"detail": ""', '"detail": "grind failed: ⊢ False"'),
+                    _UnitGraph())
+    check("a run's events keep each open goal with its hypotheses, and each attempt's stage and detail",
+          any(k == "open_goal" and f.get("text") == "h : i < l.length\n⊢ (x :: l)[i] = y" for k, f in seen)
+          and any(k == "attempt" and f.get("label") == "a" and f.get("stage") == "elab"
+                  and f.get("detail") == "grind failed: ⊢ False" for k, f in seen), str(seen)[:500])
     check("a failed proof reports the goal left, not the last closer's error",
-          not pr.proved and pr.error.startswith("open goal: ⊢ (x :: l)[i] = y") and "grind" not in pr.error, pr.error)
+          not pr.proved and pr.error.startswith("open goal: h : i < l.length\n⊢ (x :: l)[i] = y") and "grind" not in pr.error,
+          pr.error)
+    long_goal = json.dumps({"head": "Aeneas.Std.WP.spec",
+                            "text": "\n".join(f"h{i} : i < l.length + {i}" for i in range(200)) + "\n⊢ (x :: l)[i] = y"})
+    pr, _ = run(lambda code: f"warning: LSS_GOALS {long_goal}\n" + _verdict_line("_aeneas_a", False, "elab"), _UnitGraph())
+    check("a long goal's report keeps its target, after the hypotheses nearest it",
+          pr.error.startswith("open goal: …") and pr.error.endswith("h199 : i < l.length + 199\n⊢ (x :: l)[i] = y")
+          and len(pr.error) < 1300, pr.error[-200:])
 
     # the crate's constants, branches and values; callees with no spec opened; enum arguments split
     class CallerGraph(_UnitGraph):

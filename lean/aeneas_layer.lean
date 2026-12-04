@@ -174,7 +174,8 @@ elab "lss_log_goals" : tactic => do
       let head := match ty.getAppFn with
         | .const n _ => toString n
         | _ => "?"
-      let text := (<- Lean.Meta.ppExpr ty).pretty
+      -- the goal with its hypotheses, as Lean shows it, so a run's events say what was left
+      let text := (<- Lean.Meta.ppGoal g).pretty
       let json := Lean.Json.mkObj [("head", Lean.Json.str head), ("text", Lean.Json.str text)]
       logWarning m!"LSS_GOALS {Lean.Json.compress json}"
 

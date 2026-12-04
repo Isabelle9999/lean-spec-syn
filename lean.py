@@ -908,7 +908,7 @@ class LeanChecker:
                 continue
             goals.append(goal)
             events.emit("open_goal", unit=func_name, candidate_id=candidate_id,
-                        head=goal.get("head", "?"))
+                        head=goal.get("head", "?"), text=goal.get("text", "")[:4000])
 
         verdicts = parse_proof_verdicts(combined)
 
@@ -939,8 +939,10 @@ class LeanChecker:
             state = self._aeneas_env_for(rust_project_dir)  # a hammer timeout restarts the server
 
         blamed = self._blame(g, state, unit, candidate_stmt, attempts[1][1])
-        # what step* left, not the last closer's complaint about it
-        error = ("open goal: " + goals[0].get("text", "")[:300]) if goals else combined.strip()[:200]
+        # what step* left, not the last closer's complaint about it; a goal's hypotheses come
+        # before its target, so a long goal keeps its end: the target and the nearest hypotheses
+        left = goals[0].get("text", "") if goals else ""
+        error = ("open goal: " + (left if len(left) <= 1200 else "…" + left[-1200:])) if goals else combined.strip()[:200]
         return ProofResult(proved=False, method="", error=error, blamed_callees=blamed)
 
     @events.layer("aeneas")
