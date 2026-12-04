@@ -654,7 +654,7 @@ class LeanChecker:
                 "open Aeneas Aeneas.Std Result ControlFlow Error\n" +
                 proof_check_text() + "\n" + _aeneas_layer_text()), selector
 
-    def _aeneas_build_env(self, project_dir):
+    def _aeneas_build_env(self, project_dir, retry=True):
         """fresh env = crate text + the options and Aeneas opens the benches' own
         lean_code + lean_preamble use + the aeneas layer, then the crate's namespace
         entered, in the pinned aeneas project (a bench's own `open <crate>` inside it
@@ -688,7 +688,14 @@ class LeanChecker:
         ok = r.rc == 0 and r.new_env is not None
         if not ok:
             errs = _errors(combined)
-            print(f"  aeneas env build failed: {(errs[0] if errs else combined.strip())[:200]}")
+            # a failure Lean names (an error in the crate) is the crate's; one it does not
+            # (a time-out, a crashed or memory-killed REPL on a loaded machine) is tried once more
+            why = (f"rc {r.rc}, timed out {r.timed_out}, memory-killed {r.mem_killed}, "
+                   f"server restarts {server.stats()['restarts']}")
+            print(f"  aeneas env build failed ({why}): {(errs[0] if errs else combined.strip())[:200]}")
+            if retry and (r.timed_out or r.mem_killed or r.restarted or not errs):
+                return self._aeneas_build_env(project_dir, retry=False)
+            combined = f"{why}: {combined}"
         state = {"env": r.new_env, "env0": r0.new_env, "crate": g.crate, "admitted": [], "active": {}, "helpers": {},
                  "restarts": server.stats()["restarts"], "ok": ok, "error": combined[:300]}
         self._aeneas_env[project_dir] = state

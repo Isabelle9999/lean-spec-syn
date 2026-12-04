@@ -110,6 +110,36 @@ def run_static_routing():
         check(f"crate env with rust_hammer={on}: Hammer imported and its selector set" if on else
               "crate env with rust_hammer=False: no Hammer", has == on, text[:80])
 
+    # a crate env build Lean names no error for (a time-out on a loaded machine) is tried once more
+    import io
+    import contextlib
+
+    class _Flaky(FakeServer):
+        def __init__(self, fail, stderr=""):
+            super().__init__()
+            self.fail, self.err = fail, stderr
+
+        def check(self, code, timeout=None, env=None, prelude=""):
+            self.sent.append({"code": code, "env": env})
+            if self.fail > 0 and env is None:
+                self.fail -= 1
+                return lean_server.CheckResult(stdout="", stderr=self.err, rc=1, via="repl", new_env=None,
+                                               timed_out=not self.err)
+            return lean_server.CheckResult(stdout="", stderr="", rc=0, via="repl", new_env=99)
+    for fail, err, want_ok, want_builds, title in (
+            (1, "", True, 2, "a crate env build that times out is tried once more, and then kept"),
+            (2, "", False, 2, "a crate env build that times out twice fails, saying why"),
+            (1, ":3:1: error: unknown identifier 'x'\n", False, 1,
+             "a crate env build Lean names an error for is not tried again")):
+        flaky, out = _Flaky(fail, err), io.StringIO()
+        with Patch((lean_server, "get_server", lambda *a, **k: flaky), (callgraph, "for_project", lambda p: _Graph())), \
+                contextlib.redirect_stdout(out):
+            st = lean.LeanChecker()._aeneas_build_env("/crate")
+        builds = sum(1 for x in flaky.sent if x["env"] is None)
+        check(title, st["ok"] == want_ok and builds == want_builds
+              and (want_ok or "timed out" in st["error"] or "unknown identifier" in st["error"])
+              and "aeneas env build failed (rc 1, timed out" in out.getvalue(), f"{st} {builds} {out.getvalue()[:300]}")
+
     fake = FakeServer(lambda code: _verdict_line("t", True))
     checker, state = _routed_checker(fake)
     with Patch((lean_server, "get_server", lambda *a, **k: fake)):
