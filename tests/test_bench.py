@@ -329,16 +329,25 @@ def run_static_bench():
             with contextlib.redirect_stdout(io.StringIO()):
                 bench.run("dev", "base", bench._overrides(["proof.rust_hammer=true", "proof.split_seconds=60"]),
                           checker=_Builds())
-            one_each = all(a.count("--bench") == 1 and a[a.index("--bench") + 1] in {b for _, b in dev_keys}
-                           for a, _ in calls)
+            by_crate = {a[a.index("--rust-project") + 1]: a[a.index("--bench") + 1:a.index("--force-full")]
+                        for a, _ in calls}
             argv, env = calls[0] if calls else ([], {})
-            check("each function runs in its own process, with the tag, the overrides and the tag's own cache",
-                  len(calls) == len(dev_keys) and one_each and "--force-full" in argv
-                  and argv[argv.index("--rust-project") + 1] in ("/s/a", "/s/b")
+            with open(os.path.join(".lss", "bench", "base", "meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            dev_a = [b for c, b in sorted(dev_keys) if c == "A"]
+            want_a = dev_a + (["rust_f"] if "rust_g" in dev_a and "rust_f" not in dev_a else [])
+            check("each crate runs in one process, its set functions first, then the functions they call, "
+                  "with the tag, the overrides and the tag's own cache",
+                  len(calls) == len({c for c, _ in dev_keys}) and "--force-full" in argv
+                  and by_crate.get("/s/a", []) == want_a
+                  and by_crate.get("/s/b", []) == [b for c, b in sorted(dev_keys) if c == "B"]
                   and env.get("LSS_BENCH_TAG") == "base"
                   and env.get("LSS_CACHE_PATH") == os.path.join(".lss", "bench", "base", "cache.json")
                   and json.loads(env.get("LSS_OVERRIDES", "{}")) == {"proof": {"rust_hammer": True, "split_seconds": 60}},
-                  str(calls))
+                  f"{calls} {dev_keys}")
+            check("a callee run only for its caller is listed apart and not counted",
+                  meta.get("callees") == [f"{b}@A" for b in want_a if b not in dev_a]
+                  and sorted(meta["units"]) == sorted(f"{b}@{c}" for c, b in dev_keys), str(meta))
             n = len(calls)
             try:
                 bench.run("dev", "base", {}, checker=_Builds())

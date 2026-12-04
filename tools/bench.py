@@ -204,23 +204,45 @@ def run(set_name, tag, overrides, final=False, checker=None):
     import loader
     paths = {loader.crate_layout(p, loader.load_manifest(p))[2]: os.path.abspath(p) for p in _suite()}
     _require_building(sorted({paths[u["crate"]] for u in units}), checker)
+    runs = _with_callees(units, paths)
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
         json.dump({"set": set_name, "units": [u["bench"] + "@" + u["crate"] for u in units],
                    "kinds": {u["bench"] + "@" + u["crate"]: u["kinds"] for u in units},
+                   "callees": [b + "@" + c for c, bs in runs.items() for b in bs
+                               if b not in {u["bench"] for u in units if u["crate"] == c}],
                    "paths": paths, "overrides": overrides}, f, indent=1)
     # a fresh proof cache per tag, so a second config never reuses the first's proofs
     env = {**os.environ, "LSS_BENCH_TAG": tag, "LSS_OVERRIDES": json.dumps(overrides),
            "LSS_CACHE_PATH": os.path.join(out_dir, "cache.json")}
-    for u in units:
-        # one process per function: a timed-out function's thread ends with its process
-        # and never shares a Lean server with the next function
-        log = os.path.join(out_dir, f"{u['crate']}.{u['bench']}.log")
-        print(f"{u['crate']}: {u['bench']} (log {log})", flush=True)
+    for crate, benches in runs.items():
+        # one process per crate, its functions callees first (run.py sorts them): a
+        # caller's proof steps through the specs its callees proved in that process
+        log = os.path.join(out_dir, f"{crate}.log")
+        print(f"{crate}: {len(benches)} functions (log {log})", flush=True)
         with open(log, "w", encoding="utf-8") as f:
-            r = subprocess.run([sys.executable, "run.py", "--rust-project", paths[u["crate"]],
-                                "--bench", u["bench"], "--force-full"], stdout=f, stderr=subprocess.STDOUT, env=env)
+            r = subprocess.run([sys.executable, "run.py", "--rust-project", paths[crate],
+                                "--bench", *benches, "--force-full"], stdout=f, stderr=subprocess.STDOUT, env=env)
         print(f"  exit {r.returncode}", flush=True)
+
+
+def _with_callees(units, paths):
+    """{crate: bench names} to run: each crate's set functions, then every function
+    they call, directly or not, that is a unit of its own (opaque ones have no body).
+    a callee's specs reach a caller only through the crate env of the process that
+    proved them, so the callees run in the same process, before their callers; they
+    are run, not counted (meta.json "callees")."""
+    import callgraph
+    import loader
+    out = {}
+    for crate in sorted({u["crate"] for u in units}):
+        g = callgraph.for_project(paths[crate])
+        by_lean = {b["lean_name"]: b["name"] for b in loader.load_rust_project(paths[crate])}
+        mine = [u["bench"] for u in units if u["crate"] == crate]
+        extra = {by_lean[c] for u in units if u["crate"] == crate for c in g.transitive_callees(u["lean_name"])
+                 if c in by_lean and not g.is_opaque(c)}
+        out[crate] = mine + sorted(extra - set(mine))
+    return out
 
 
 # ---- statistics ----
@@ -255,6 +277,7 @@ def results(tag, runs_dir=os.path.join(".lss", "runs")):
         meta = json.load(f)
     rows = {u: {"status": "unknown", "reason": "no result", "usd": 0.0, "input": 0, "output": 0,
                 "lean_s": 0.0, "seconds": 0.0, "proved": 0, "generated": 0} for u in meta["units"]}
+    callees = set(meta.get("callees", []))
     for path in sorted(glob.glob(os.path.join(runs_dir, "*.events.jsonl"))):
         with open(path, encoding="utf-8") as f:
             evs = [json.loads(line) for line in f if line.strip()]
@@ -264,6 +287,8 @@ def results(tag, runs_dir=os.path.join(".lss", "runs")):
         crate = next((c for c, p in meta["paths"].items() if p == start.get("project")), None)
         for e in evs:
             key = f"{e.get('unit')}@{crate}"
+            if key in callees and e["kind"] == "llm":
+                meta["callee_usd"] = meta.get("callee_usd", 0.0) + e.get("usd", 0.0)
             if key not in rows:
                 continue
             r = rows[key]
@@ -301,6 +326,9 @@ def report(tag):
     print(f"cost: ${usd:.2f} total, ${usd / max(1, len(rows)):.2f} per function; "
           f"wall {sum(r['seconds'] for r in rows.values()) / 3600:.1f} h; "
           f"Lean {sum(r['lean_s'] for r in rows.values()) / 3600:.1f} h")
+    if meta.get("callees"):
+        print(f"callees run first so callers can use their specs (not counted above): "
+              f"{len(meta['callees'])} functions, ${meta.get('callee_usd', 0.0):.2f}")
     by_kind = defaultdict(list)
     for u, ks in meta.get("kinds", {}).items():
         for kd in ks:
