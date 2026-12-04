@@ -544,6 +544,9 @@ class _FakeGraph:
     def can_diverge(self, n):
         return False
 
+    def is_constant(self, n):
+        return False
+
     def recursive(self, n):
         return False
 

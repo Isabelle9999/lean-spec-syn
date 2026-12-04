@@ -84,7 +84,9 @@ def check_candidate(lean_checker, candidate_text, func_name, lean_code, project_
         server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
         env = state["env"]
         g = _callgraph.for_project(project_dir)
-        manifest_names = sorted(g.names)
+        # a spec may not name another crate function (it would restate the code), but may
+        # name a constant that is a value (`r.val < mlkem.ntt.Q.val`), as the code does
+        manifest_names = sorted(n for n in g.names if not g.is_constant(n))
         # callgraph keys everything by the crate-qualified name (e.g.
         # "FeatureSuite.search.linear_search"), but callers pass func_name the
         # same unqualified way Lean source itself writes it inside the crate's namespace

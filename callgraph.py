@@ -321,6 +321,12 @@ class CallGraph:
         info = self._manifest_info.get(name)
         return bool(info.get("is_opaque", False)) if info else False
 
+    def is_constant(self, name):
+        """a crate constant that is a value (`def Q : U32 := 3329#u32`), not a computation
+        (one that can fail is a function returning Result)."""
+        info = self._manifest_info.get(name)
+        return bool(info) and info.get("kind") == "global"
+
 
 def for_project(project_path):
     """call graph for a Rust/Aeneas project: names from the manifest, text from
