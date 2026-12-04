@@ -423,6 +423,9 @@ def run_static_attempts():
     check("a spec of a function that has a proved spec is tried from it: no unfold, its lemma left on",
           pr.proved and pr.method == "aeneas:o" and "unfold" not in o_code.split("theorem _aeneas_o", 1)[-1]
           and "attribute [-step]" not in o_code, f"{pr} {o_code[:300]}")
+    admit = next((x["code"] for x in fake.sent if "name:lss_admitted_0 " in x["code"]), "")
+    check("a spec proved from the function's own spec is admitted with that spec left on",
+          admit and "attribute [-step]" not in admit and state["admitted"][-1][1] == stmt, admit[:300])
 
 
 def run_static_loop():
@@ -1004,6 +1007,9 @@ def run_full_symcrypt(checker):
     for title, fn, stmt, label in steps:
         pr = checker.try_aeneas(stmt, fn, SYMCRYPT)
         check(title, pr.proved and (label is None or pr.method == label), f"{pr.method} {pr.error[:400]}")
+        if label == "aeneas:o":
+            check("a point spec proved from the function's own spec is admitted for its callers",
+                  any(s == stmt for _, s, _, _ in checker._aeneas_env_for(SYMCRYPT)["admitted"]))
     check("the formatter axiom is listed with the proof", any(a.endswith("core.fmt.Formatter") for a in pr.axioms or []),
           str(pr.axioms))
     for f, op in (("andnot", "(~~~ self[j]!) &&& other[j]!"), ("xor", "self[j]! ^^^ other[j]!")):

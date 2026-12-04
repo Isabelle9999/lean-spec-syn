@@ -792,16 +792,20 @@ class LeanChecker:
         return "\n\n".join(body for h, body in known.items() if h in used)
 
     @staticmethod
-    def _own_step(state, unit):
-        """(hide, restore) commands around a proof of a spec of `unit`: the unit's own
-        step lemma is taken off while the proof runs, so step* goes through the
-        recursive call by the theorem being proved (Aeneas's tutorial pattern,
-        Tutorial/Solutions.lean) and not by a spec proved earlier for the same function
-        (a zero-index list_nth_mut spec left `tl = Cons ?x ?tl` open on every later
-        list_nth_mut spec). put back before a proved spec is registered, so
-        lss_register_step combines or keeps exactly as it would."""
+    def _own_step(state, unit, tactic):
+        """(hide, restore) commands around a proof of a spec of `unit` by `tactic`: when the
+        tactic unfolds the function, the unit's own step lemma is taken off while the proof
+        runs, so step* goes through the recursive call by the theorem being proved (Aeneas's
+        tutorial pattern, Tutorial/Solutions.lean) and not by a spec proved earlier for the
+        same function (a zero-index list_nth_mut spec left `tl = Cons ?x ?tl` open on every
+        later list_nth_mut spec). a tactic that unfolds nothing (try_aeneas_own) steps the
+        function's own call, by that lemma, so it stays on: hidden, step* takes the theorem
+        being proved and Lean rejects it as non-terminating. put back before a proved spec
+        is registered, so lss_register_step combines or keeps exactly as it would."""
         own = state["active"].get(unit)
-        return (f"attribute [-step] {own}\n", f"\nattribute [step] {own}") if own else ("", "")
+        if not own or not re.search(r"^\s*unfold\b", tactic, re.M):
+            return "", ""
+        return f"attribute [-step] {own}\n", f"\nattribute [step] {own}"
 
     def _aeneas_admit(self, project_dir, state, name, stmt, tactic, unit):
         """extend the crate's env once with the winning proof, @[step]-registered.
@@ -813,7 +817,7 @@ class LeanChecker:
         aeneas_dir = _lss_config.project_dir("aeneas")
         heartbeats, timeout = _aeneas_budget(tactic)
         server = _lean_server.get_server(aeneas_dir)
-        hide, restore = self._own_step(state, unit)
+        hide, restore = self._own_step(state, unit, tactic)
         head = f"theorem {name} : {stmt}"
         if "\ntermination_by" in tactic:  # a recursive theorem (try_rec_loop): its binders before the colon
             binders, rest, _ = stmt_binders(stmt)
@@ -895,7 +899,7 @@ class LeanChecker:
         full += (f"\nset_option maxHeartbeats {heartbeats} in\n"
                  f"theorem _aeneas_{label_c} : {candidate_stmt} := by\n  {tactic_c}")
 
-        hide, _ = self._own_step(state, unit)
+        hide, _ = self._own_step(state, unit, start)  # every attempt unfolds the function
         r = server.check(hide + full, timeout=90 + 30 * (len(proofs) - 2), env=state["env"])
         self.lean_calls += 1
         combined = (r.stdout or "") + (r.stderr or "")
@@ -1004,7 +1008,7 @@ class LeanChecker:
                 for d in DECREASING] + ([""] if guess else [])
         heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
         server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
-        hide, _ = self._own_step(state, unit)
+        hide, _ = self._own_step(state, unit, shapes[0])  # every shape unfolds the function
         last = ""
         for shape in shapes:
             for end in ends:
@@ -1055,7 +1059,7 @@ class LeanChecker:
                   + AENEAS_CLOSE.replace("\n  ", "\n    ") + "\n  · first | rfl | simp | simp_all")
         heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
         server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
-        r = server.check(self._own_step(state, unit)[0] +
+        r = server.check(self._own_step(state, unit, tactic)[0] +
                          proof_check_call(f"theorem _aeneas_loop : {candidate_stmt} := by\n  {tactic}", "_aeneas_loop",
                                           heartbeats), timeout=120, env=state["env"])
         self.lean_calls += 1
@@ -1139,7 +1143,7 @@ class LeanChecker:
         first, _, rest = tactic.partition("\n")
         flat = first.strip() + ("\n" + textwrap.dedent(rest) if rest else "")
         abs_txt = ", ".join(f"{c} {lemma or '_'}" for c, lemma in abstract)
-        text = (self._own_step(state, unit)[0] + f'lss_modular {tag} unit:{unit} stmt:"{_escape_lean_str(stmt)}" '
+        text = (self._own_step(state, unit, tactic)[0] + f'lss_modular {tag} unit:{unit} stmt:"{_escape_lean_str(stmt)}" '
                 f'tactic:"{_escape_lean_str(flat)}" abstract:[{abs_txt}] inline:[{", ".join(inline)}] '
                 f'heartbeats:{heartbeats}')
         r = server.check(text, timeout=timeout, env=state["env"])

@@ -518,13 +518,19 @@ def run_static_modularity():
     check("admit records the unit's active step lemma",
           st["active"] == {"C.swap": "lss_admitted_3.comb"} and st["env"] == 1 and len(st["admitted"]) == 1, str(st))
     fake = _FakeServer(lambda code: _verdict_line("lss_admitted_4", True))
-    _with_fake(fake, lambda: checker._aeneas_admit("/p", st, "lss_admitted_4", "stmt", "step*", "C.swap"))
+    _with_fake(fake, lambda: checker._aeneas_admit("/p", st, "lss_admitted_4", "stmt", tactic, "C.swap"))
     sent = fake.sent[0] if fake.sent else ""
     order = [sent.find(x) for x in ["attribute [-step] lss_admitted_3.comb\n", "lss_check_proof",
                                     "attribute [step] lss_admitted_3.comb", "lss_register_step lss_admitted_4"]]
     check("a later spec of the same unit is proved with the unit's own step lemma taken off, put back before "
           "it is registered", sent.startswith("attribute [-step] lss_admitted_3.comb\n") and -1 not in order
           and order == sorted(order), sent[:300])
+    fake = _FakeServer(lambda code: _verdict_line("lss_admitted_5", True))
+    _with_fake(fake, lambda: checker._aeneas_admit("/p", st, "lss_admitted_5", "stmt", "lss_spec_form\n  step*", "C.swap"))
+    sent = fake.sent[0] if fake.sent else ""
+    check("a spec proved by the unit's own step lemma, unfolding nothing, is admitted with that lemma left on",
+          "attribute [-step]" not in sent and "attribute [step]" not in sent and "lss_register_step lss_admitted_5" in sent
+          and len(st["admitted"]) == 3, sent[:300])
     fake = _FakeServer(modular_reply(lambda code: True))
     _with_fake(fake, lambda: checker._modularity(g, {"env": 7, "active": {"C.top": "lss_admitted_5.step",
                                                                            "C.swap": "lss_admitted_0.step"}},
