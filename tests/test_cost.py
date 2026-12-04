@@ -748,6 +748,42 @@ def run_static_context():
         text = checker.unit_context("/crate", "m.even")
         check("a recursive unit gets the rest of its recursion group", "def m.odd " in text and "def m.even " in text, text)
 
+    # the library types a unit's code names, as Lean prints them; a loop written as a recursive function said so
+    import lean_server
+
+    class _LoopCtx(_CtxGraph):
+        def def_text(self, n):
+            if n == "C.m.loop":
+                return ("def m.loop (iter : core.ops.range.Range Std.Usize) (c : core.marker.CopyU8) : Result Unit := do\n"
+                        "  m.loop iter c\npartial_fixpoint")
+            return super().def_text(n)
+
+        def recursive(self, n):
+            return n == "C.m.loop" or super().recursive(n)
+
+    class _Prints:
+        asked = []
+
+        def check(self, code, timeout=None, env=None, prelude=""):
+            self.asked.append(code)
+            text = ("structure Aeneas.Std.core.ops.range.Range (Idx : Type u) : Type u\nfields:\n  start : Idx\n  «end» : Idx"
+                    if "Range" in code else "@[reducible] def Aeneas.Std.core.marker.CopyU8 : core.marker.Copy U8 := ...")
+            return lean_server.CheckResult(stdout="", stderr="", rc=0, via="repl", new_env=3,
+                                           messages=[{"severity": "info", "text": text}])
+    prints = _Prints()
+    checker = lean.LeanChecker()
+    checker._aeneas_env["/crate"] = {"ok": True, "env": 3, "admitted": [], "helpers": {}}
+    with Patch((callgraph, "for_project", lambda p: _LoopCtx()), (lean_server, "get_server", lambda *a, **k: prints)):
+        text = checker.unit_context("/crate", "m.loop")
+        checker.unit_context("/crate", "m.loop")
+    check("a library type the code names comes along as Lean prints it, a library instance does not",
+          "-- library type core.ops.range.Range:\nstructure Aeneas.Std.core.ops.range.Range" in text and "«end» : Idx" in text
+          and "library type core.marker.CopyU8" not in text, text[:600])
+    check("each library type is asked of Lean once per crate", len(prints.asked) == 2, str(prints.asked))
+    check("a loop Aeneas wrote as a recursive function is said to want its invariant as its spec",
+          "is a loop (or recursion) Aeneas wrote as a recursive function" in text
+          and "`iter.start.val ≤ N`" in text, text[-500:])
+
     llm = object.__new__(synth.LLMClient)
     sent = []
     setattr(llm, "_ask", lambda prompt: sent.append(prompt) or "```lean\ntheorem t : ∀ x, f x ⦃ r => r = x ⦄ := sorry\n```")
@@ -766,6 +802,9 @@ def run_static_context():
     check("a round's focus is added to the spec prompt, which keeps its rules",
           bool(sent) and "THIS ROUND: simple ones" in sent[0] and "SPEC FORM" in sent[0], (sent or [""])[0][-300:])
     llm.generate_specs("import Aeneas\nimport C.Code.Funs\n", [], func_name="f", func_source="def f (x : Std.U32) : Result Std.U32 := ok x")
+    check("the Rust prompt asks for a theorem about every input, and says which constants are numbers and Range's fields",
+          bool(sent) and "at least one theorem that gives the result for every input" in sent[0]
+          and "defined as a Result (def SIZE" in sent[0] and "iter.end, not iter.end_" in sent[0], (sent or [""])[0][-2000:])
     check("the Rust prompt shows a helper definition and says it calls no crate function",
           bool(sent) and "def toList {T : Type}" in sent[0] and "never a crate\n  function" in sent[0]
           and "(toList l)[i.val]?" in sent[0], (sent or [""])[0][-1500:])

@@ -1096,9 +1096,34 @@ class LeanChecker:
                 parts.append(g.def_text(c) or "")
         i = g.scc_of(name)
         group = sorted(g.sccs[i] - {name}) if i is not None else []
-        parts += [g.def_text(m) or "" for m in group] + [g.def_text(name) or ""]
+        own = g.def_text(name) or ""
+        parts += [g.def_text(m) or "" for m in group] + [own]
+        if "partial_fixpoint" in own and g.recursive(name):
+            parts.append(f"-- {name} is a loop (or recursion) Aeneas wrote as a recursive function: a spec of it is "
+                         "its invariant over its own arguments, e.g. for a loop over `iter : Range Usize` writing "
+                         "an array: hypotheses `iter.end.val = N`, `iter.start.val ≤ N`, and the result at each "
+                         "position j < N given before `iter.start` (unchanged) and from it on (processed)")
         body = "\n\n".join(p for p in parts if p)
-        return "\n\n".join(_types_named(g.crate_text, body) + [body])
+        return "\n\n".join(_types_named(g.crate_text, body) + self._library_types(project_dir, body) + [body])
+
+    def _library_types(self, project_dir, text):
+        """the definitions of the Aeneas library types `text` names (`core.ops.range.Range`:
+        its fields are `start` and `end`), as Lean prints them in the crate's env, each
+        asked once per crate; [] while the env is not built."""
+        state = self._aeneas_env.get(project_dir)
+        if not state or not state.get("ok"):
+            return []
+        known = state.setdefault("library_types", {})
+        server = None
+        for n in sorted(set(re.findall(r"(?<![\w.])(core\.(?:[a-z_]\w*\.)*[A-Z]\w*)(?![\w.])", text))):
+            if n not in known:
+                server = server or _lean_server.get_server(_lss_config.project_dir("aeneas"))
+                r = server.check(f"#print {n}", timeout=60, env=state["env"])
+                self.lean_calls += 1
+                info = "\n".join(m["text"] for m in (r.messages or []) if m.get("severity") == "info")
+                known[n] = info if re.match(r"(?:@\[[^\]]*\]\s*)?(?:structure|inductive)\b", info) else ""
+        return [f"-- library type {n}:\n{known[n]}" for n in sorted(known)
+                if known[n] and re.search(rf"(?<![\w.]){re.escape(n)}(?![\w.])", text)]
 
     def _modular_check(self, state, unit, stmt, tactic, abstract, inline):
         """one ∀-abstraction variant (lss_modular): `abstract` is [(callee, spec
