@@ -402,6 +402,20 @@ def run_static_attempts():
     check("a recursive callee, one with a proved spec, one with no code and a type that is not an enum are left alone",
           "C.rec" not in u_part and "C.done" not in u_part and "C.h" not in u_part
           and "C.Tree" not in u_part and "C.Pair" not in u_part, u_part[:300])
+    v_part = code.split("name:_aeneas_v", 1)[0].rsplit("theorem _aeneas_v", 1)[-1].split(":= by", 1)[-1]
+    check("a callee with a spec is opened too, in an attempt after the one that keeps its spec",
+          "unfold f C.done C.g\n  all_goals (try cases_type* C.Mode)\n" in v_part and "C.rec" not in v_part
+          and "C.h" not in v_part and 0 <= code.find("theorem _aeneas_u") < code.find("theorem _aeneas_v"), v_part[:300])
+    state_none = dict(state, active={})
+    setattr(checker, "_aeneas_env_for", lambda project_dir: state_none)
+    fake_none = FakeServer(lambda code: _verdict_line("_aeneas_a", False, "elab"))
+    with Patch((lean_server, "get_server", lambda *a, **k: fake_none), (callgraph, "for_project", lambda p: CallerGraph()),
+               (lss_config, "proof_cfg", _proof_cfg(rust_hammer=False))), contextlib.redirect_stdout(io.StringIO()):
+        checker.try_aeneas(stmt, "f", "/crate")
+    code_none = fake_none.sent[0]["code"] if fake_none.sent else ""
+    check("with no callee spec, no second attempt opens the same callees",
+          "name:_aeneas_u " in code_none and "_aeneas_v" not in code_none, code_none[:200])
+    setattr(checker, "_aeneas_env_for", lambda project_dir: state)
     check("crate_enums: only inductive types whose constructors take nothing",
           lean.crate_enums(CallerGraph.crate_text) == {"C.Mode"}, str(lean.crate_enums(CallerGraph.crate_text)))
     check("a function with no proved spec of its own is not tried from one",
@@ -995,10 +1009,11 @@ def run_full_symcrypt(checker):
          "mlkem.key.get_internal_params_from_params",
          "∀ (params : mlkem.key.Params), params = mlkem.key.Params.MlKem512 → "
          "mlkem.key.get_internal_params_from_params params ⦃ r => r.params = mlkem.key.Params.MlKem512 ⦄", None),
-        ("a spec past a match on an enum argument closes with its callees opened and the enums split",
+        ("a spec past a match on an enum argument closes with its callees opened, one whose only spec does not "
+         "apply too, and the enums split",
          "mlkem.sizeof_key_format_from_params",
          "∀ (params : mlkem.key.Params) (format : mlkem.key.Format), format = mlkem.key.Format.PrivateSeed → "
-         "mlkem.sizeof_key_format_from_params params format ⦃ r => r = 64#usize ⦄", "aeneas:u"),
+         "mlkem.sizeof_key_format_from_params params format ⦃ r => r = 64#usize ⦄", "aeneas:v"),
         ("a function that unwraps a Result is proved, on the axiom Rust's formatter type is",
          "mlkem.ntt.load_u16_le",
          "∀ (pb_src : Slice Std.U8) (h : 2 ≤ pb_src.length), ∀ (lss_a0 : _), lss_a0 = (0#usize) → "

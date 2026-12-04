@@ -873,16 +873,24 @@ class LeanChecker:
             # the crate's constants unfolded, branches split, equalities on values
             ("q", f"{start}{AENEAS_GLOBALS}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"),
         ]
-        # callees with no spec to step through (the spec is this caller's only), opened
-        # with it; enum arguments split, since step* does not split a `match` on one
-        callees = [c for c in sorted(g.callees(unit)) if c != unit and g.def_text(c) and not g.is_opaque(c)
-                   and not g.recursive(c) and f"{c}.body" not in g.names and c not in state["active"]]
+        # callees opened with the function (those with code, not recursive, not a loop):
+        # u those with no spec to step through, v also those with one, for a spec that does
+        # not apply here: step* takes the newest @[step] lemma that matches the call and
+        # leaves the preconditions it cannot show as goals, never trying an older one
+        # (Aeneas Tactic/Step/Step.lean:1119-1138, 849-886), so a callee whose only spec is
+        # a point spec (params = MlKem512 → ...) blocks a caller that unfolding it does not.
+        # enum arguments split, since step* does not split a `match` on one
+        openable = [c for c in sorted(g.callees(unit)) if c != unit and g.def_text(c) and not g.is_opaque(c)
+                    and not g.recursive(c) and f"{c}.body" not in g.names]
+        no_spec = [c for c in openable if c not in state["active"]]
         enums = [t for t in sorted(crate_enums(g.crate_text))
                  if re.search(r"(?<![\w.])" + re.escape(t) + r"(?![\w.])", candidate_stmt)]
-        if callees or enums:
-            cases = f"\n  all_goals (try cases_type* {' '.join(enums)})" if enums else ""
-            attempts.append(("u", f"lss_spec_form\n  try subst_vars\n  unfold {' '.join([func_name, *callees])}{cases}"
-                                  f"{AENEAS_GLOBALS}\n  all_goals (try step*){AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"))
+        cases = f"\n  all_goals (try cases_type* {' '.join(enums)})" if enums else ""
+        for label, callees in (("u", no_spec), ("v", openable)):
+            if (callees or enums) and (label == "u" or callees != no_spec):
+                attempts.append((label, f"lss_spec_form\n  try subst_vars\n  unfold {' '.join([func_name, *callees])}"
+                                        f"{cases}{AENEAS_GLOBALS}\n  all_goals (try step*){AENEAS_SPLIT}{AENEAS_VALUES}"
+                                        f"\n  {AENEAS_CLOSE}"))
         if f"{unit}.body" in g.names:
             # a loop (Aeneas's `loop` combinator, never recursive itself) opened once: what
             # holds when the loop stops at once (Std/Primitives.lean's `loop` equation)
