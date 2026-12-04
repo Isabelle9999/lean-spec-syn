@@ -214,6 +214,25 @@ HAMMER = "hammer { disableGrind := true }"
 # goals a shifted index leaves (`(x :: l)[i] = y` from `l[i - 1]? = some y`)
 AENEAS_CLOSE = ("all_goals (try simp)\n  all_goals (try simp_lists [*])\n  "
                 "all_goals first | (simp_all; done) | (simp_all <;> scalar_tac; done) | (agrind; done) | grind")
+# a step* left at a branch splits it and steps on, twice (an `if` inside a do block)
+AENEAS_SPLIT = "\n  all_goals (try split)\n  all_goals (try step*)" * 2
+# the crate's constants unfolded: Aeneas tags every global @[global_simps] (Std/Global.lean),
+# a computed one (`SIZEOF_X : Result Usize := 2#usize * 32#usize`) included
+AENEAS_GLOBALS = "\n  try simp only [global_simps] at *"
+# an equality of two scalars stated on their values (Aeneas Std/Scalar/Core.lean eq_equiv):
+# grind takes `r = a` bit by bit (U32.bv_eq_imp_eq is a grind ext lemma) and fails where
+# `r.val = a.val` closes
+AENEAS_VALUES = "\n  all_goals (try simp only [Aeneas.Std.UScalar.eq_equiv, Aeneas.Std.IScalar.eq_equiv])"
+_ENUM_DECL = re.compile(r"^inductive\s+([\w.]+)\s+where\n((?:\s*\|[^\n]*\n?)+)", re.MULTILINE)
+
+
+def crate_enums(crate_text):
+    """the crate's enums: inductive types whose constructors take nothing (a
+    recursive type would make cases_type* split for ever)."""
+    return {m.group(1) for m in _ENUM_DECL.finditer(crate_text)
+            if all(re.fullmatch(r"\s*\|\s*[\w.']+\s*", ln) for ln in m.group(2).splitlines() if ln.strip())}
+
+
 # the least time worth giving one proof attempt under a shared time budget
 MIN_TRY = 5
 
@@ -830,7 +849,19 @@ class LeanChecker:
             # recursion through the theorem being proved, and what is left closes with simp
             # (a helper is a simp lemma), then simp_lists [*], then the closers
             ("p", f"{start}\n  step*\n  {AENEAS_CLOSE}"),
+            # the crate's constants unfolded, branches split, equalities on values
+            ("q", f"{start}{AENEAS_GLOBALS}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"),
         ]
+        # callees with no spec to step through (the spec is this caller's only), opened
+        # with it; enum arguments split, since step* does not split a `match` on one
+        callees = [c for c in sorted(g.callees(unit)) if c != unit and g.def_text(c) and not g.is_opaque(c)
+                   and not g.recursive(c) and f"{c}.body" not in g.names and c not in state["active"]]
+        enums = [t for t in sorted(crate_enums(g.crate_text))
+                 if re.search(r"(?<![\w.])" + re.escape(t) + r"(?![\w.])", candidate_stmt)]
+        if callees or enums:
+            cases = f"\n  all_goals (try cases_type* {' '.join(enums)})" if enums else ""
+            attempts.append(("u", f"lss_spec_form\n  try subst_vars\n  unfold {' '.join([func_name, *callees])}{cases}"
+                                  f"{AENEAS_GLOBALS}\n  all_goals (try step*){AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"))
         if f"{unit}.body" in g.names:
             # a loop (Aeneas's `loop` combinator, never recursive itself) opened once: what
             # holds when the loop stops at once (Std/Primitives.lean's `loop` equation)
@@ -868,6 +899,14 @@ class LeanChecker:
             v = verdicts.get(f"_aeneas_{label}")
             if v and v.get("ok"):
                 return self._aeneas_proved(rust_project_dir, g, unit, candidate_stmt, label, tactic, v)
+        for label, tactic in proofs:
+            v = verdicts.get(f"_aeneas_{label}") or {}
+            events.emit("attempt", unit=func_name, candidate_id=candidate_id, label=label, stage=v.get("stage"),
+                        detail=(v.get("detail") or "")[:4000], axioms=v.get("axioms", []))
+
+        own = self.try_aeneas_own(candidate_stmt, func_name, rust_project_dir, candidate_id)
+        if own.proved:
+            return own
 
         # h: b's closers, then hammer on each goal they leave; a call of its own,
         # with hammer's time and heartbeats, made only when a and b failed
@@ -886,6 +925,31 @@ class LeanChecker:
         # what step* left, not the last closer's complaint about it
         error = ("open goal: " + goals[0].get("text", "")[:300]) if goals else combined.strip()[:200]
         return ProofResult(proved=False, method="", error=error, blamed_callees=blamed)
+
+    @events.layer("aeneas")
+    def try_aeneas_own(self, candidate_stmt, func_name, rust_project_dir, candidate_id=None):
+        """a spec of a function that already has a proved spec, from that spec: no
+        unfold, step* takes the function's own @[step] lemma (a point spec, `a = 0 →
+        mod_reduce a ⦃ r = 0 ⦄`, from the general one, where unfolding hits Lean's
+        recursion limit). tried only when the function has one: with none, step* would
+        take the theorem being proved."""
+        state = self._aeneas_env_for(rust_project_dir)
+        g = _callgraph.for_project(rust_project_dir)
+        unit = func_name if func_name in g.names else f"{g.crate}.{func_name}"
+        if not state["ok"] or unit not in state["active"]:
+            return ProofResult(proved=False, method="", error="no proved spec of the function to start from")
+        tactic = f"lss_spec_form\n  try subst_vars{AENEAS_GLOBALS}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"
+        heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
+        server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
+        r = server.check(proof_check_call(f"theorem _aeneas_o : {candidate_stmt} := by\n  {tactic}", "_aeneas_o",
+                                          heartbeats), timeout=90, env=state["env"])
+        self.lean_calls += 1
+        v = parse_proof_verdicts((r.stdout or "") + (r.stderr or "")).get("_aeneas_o") or {}
+        events.emit("attempt", unit=func_name, candidate_id=candidate_id, label="o", stage=v.get("stage"),
+                    detail=(v.get("detail") or "")[:4000], axioms=v.get("axioms", []))
+        if v.get("ok"):
+            return self._aeneas_proved(rust_project_dir, g, unit, candidate_stmt, "o", tactic, v)
+        return ProofResult(proved=False, method="", error=(v.get("detail") or "")[:300])
 
     @events.layer("aeneas")
     def try_loop(self, candidate_stmt, func_name, rust_project_dir, measure, invariant, candidate_id=None):

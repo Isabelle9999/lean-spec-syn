@@ -1676,6 +1676,22 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                 spec["status"] = "unproved"
                 _verdict(spec, status="unproved", method="")  # the statement is kept for replaying closers
 
+        # a spec proved later in the pass may give an earlier, unproved spec of the same
+        # function (lean.try_aeneas_own: a point spec from the general one): once more each
+        if source == "rust-aeneas" and _lss_config.proof_cfg()["aeneas_layer"] \
+                and any(sp["status"] == "proved" for sp in specs):
+            for spec in specs:
+                if spec["status"] != "unproved":
+                    continue
+                with events.context(candidate_id=spec["name"]):
+                    pr = lean_checker.try_aeneas_own(spec["stmt"], func, project_dir, candidate_id=spec["name"])
+                    if pr.proved:
+                        spec.update(status="proved", method=pr.method, proof=pr.proof_text, axioms=pr.axioms,
+                                    modular=pr.modular, needs_callee_body=pr.needs_callee_body)
+                        if verbose:
+                            print(f"  [g4] {spec['name']}: proved (aeneas) from the function's own spec")
+                        _verdict(spec, status="proved", method=pr.method)
+
     # pbt: final check for unproved specs
     for spec in specs:
         if spec["status"] in ("proved", "rejected", "refuted"):

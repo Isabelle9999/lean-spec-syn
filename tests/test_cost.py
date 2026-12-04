@@ -229,6 +229,16 @@ def run_static_routing():
 class _UnitGraph:
     crate = "C"
     names = {"C.f"}
+    crate_text = ""
+
+    def callees(self, unit):
+        return set()
+
+    def def_text(self, unit):
+        return ""
+
+    def is_opaque(self, unit):
+        return False
 
     def callees_outside_scc(self, unit):
         return []
@@ -339,6 +349,65 @@ def run_static_attempts():
                 + _verdict_line("_aeneas_a", False, "elab"), _UnitGraph())
     check("a failed proof reports the goal left, not the last closer's error",
           not pr.proved and pr.error.startswith("open goal: ⊢ (x :: l)[i] = y") and "grind" not in pr.error, pr.error)
+
+    # the crate's constants, branches and values; callees with no spec opened; enum arguments split
+    class CallerGraph(_UnitGraph):
+        names = {"C.f", "C.g", "C.h", "C.rec", "C.done"}
+        crate_text = ("inductive C.Mode where\n  | A\n  | B\n\ninductive C.Tree where\n  | leaf\n"
+                      "  | node (l r : C.Tree)\n\nstructure C.Pair where\n  x : Nat\n")
+
+        def callees(self, unit):
+            return {"C.g", "C.rec", "C.done", "C.h"} if unit == "C.f" else set()
+
+        def def_text(self, unit):
+            return "" if unit == "C.h" else "def x := 1"
+
+        def recursive(self, unit):
+            return unit == "C.rec"
+
+    import io
+    import contextlib
+    stmt = "∀ (m : C.Mode) (t : C.Tree) (p : C.Pair), C.f m t p ⦃ r => r = 64#usize ⦄"
+    checker = lean.LeanChecker()
+    state = {"ok": True, "env": 3, "admitted": [], "active": {"C.done": "lss_admitted_7"}, "restarts": 0}
+    setattr(checker, "_aeneas_env_for", lambda project_dir: state)
+    fake = FakeServer(lambda code: _verdict_line("_aeneas_a", False, "elab"))
+    with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: CallerGraph()),
+               (lss_config, "proof_cfg", _proof_cfg(rust_hammer=False))), contextlib.redirect_stdout(io.StringIO()):
+        pr = checker.try_aeneas(stmt, "f", "/crate")
+    code = (fake.sent[0]["code"] if fake.sent else "").replace("\\n", "\n")
+    q_part = code.split("name:_aeneas_q", 1)[0].rsplit("theorem _aeneas_q", 1)[-1]
+    u_part = code.split("name:_aeneas_u", 1)[0].rsplit("theorem _aeneas_u", 1)[-1].split(":= by", 1)[-1]
+    check("constants unfolded, branches split and equalities taken on values, then the closers",
+          "unfold f\n  try simp only [global_simps] at *\n  step*\n  all_goals (try split)" in q_part
+          and "Aeneas.Std.UScalar.eq_equiv" in q_part and "(agrind; done) | grind" in q_part, q_part[:400])
+    check("callees with no spec of their own are opened with the function, enum arguments split",
+          "unfold f C.g\n  all_goals (try cases_type* C.Mode)\n  try simp only [global_simps] at *\n"
+          "  all_goals (try step*)" in u_part, u_part[:300])
+    check("a recursive callee, one with a proved spec, one with no code and a type that is not an enum are left alone",
+          "C.rec" not in u_part and "C.done" not in u_part and "C.h" not in u_part
+          and "C.Tree" not in u_part and "C.Pair" not in u_part, u_part[:300])
+    check("crate_enums: only inductive types whose constructors take nothing",
+          lean.crate_enums(CallerGraph.crate_text) == {"C.Mode"}, str(lean.crate_enums(CallerGraph.crate_text)))
+    check("a function with no proved spec of its own is not tried from one",
+          not any("name:_aeneas_o " in x["code"] for x in fake.sent) and not pr.proved, str(pr)[:200])
+
+    # a point spec from the function's own proved spec: no unfold, its own lemma not hidden
+    state["active"]["C.f"] = "lss_admitted_3"
+
+    def o_wins(code):
+        if "name:lss_admitted_0 " in code:
+            return _verdict_line("lss_admitted_0", True)
+        return _verdict_line("_aeneas_o", True) if "name:_aeneas_o " in code else _verdict_line("_aeneas_a", False, "elab")
+    fake = FakeServer(o_wins)
+    with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: CallerGraph()),
+               (lss_config, "proof_cfg", _proof_cfg(rust_hammer=False))), contextlib.redirect_stdout(io.StringIO()):
+        pr = checker.try_aeneas(stmt, "f", "/crate")
+    o = next((x for x in fake.sent if "name:_aeneas_o " in x["code"]), {"code": ""})
+    o_code = o["code"].replace("\\n", "\n")
+    check("a spec of a function that has a proved spec is tried from it: no unfold, its lemma left on",
+          pr.proved and pr.method == "aeneas:o" and "unfold" not in o_code.split("theorem _aeneas_o", 1)[-1]
+          and "attribute [-step]" not in o_code, f"{pr} {o_code[:300]}")
 
 
 def run_static_loop():

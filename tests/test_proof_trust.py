@@ -267,6 +267,16 @@ def run_static():
 class _FakeGraph:
     crate = "C"
     names = {"C.top", "C.swap", "C.rec", "C.leaf"}
+    crate_text = ""
+
+    def callees(self, unit):
+        return set()
+
+    def def_text(self, unit):
+        return ""
+
+    def is_opaque(self, unit):
+        return False
 
     def callees_outside_scc(self, unit):
         return {"C.top": ["C.leaf", "C.swap"], "C.rec": ["C.swap"]}.get(unit, [])
