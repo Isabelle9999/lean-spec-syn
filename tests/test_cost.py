@@ -964,6 +964,58 @@ def run_full_context(rust_dir, benches, checker):
     check("the context is under a fifth of Types.lean + Funs.lean", len(text) * 5 < whole, f"{len(text)} vs {whole}")
 
 
+SYMCRYPT = os.path.expanduser("~/lss_symcrypt")
+LANE4_LOOP = ("∀ (iter : core.ops.range.Range Std.Usize) (self : sha3.keccak4x.Lane4) (other : sha3.keccak4x.Lane4) "
+              "(r : Array Std.U64 4#usize), iter.end.val = 4 → iter.start.val ≤ 4 → sha3.keccak4x.Lane4.{f}_loop iter self "
+              "other r ⦃ r' => ∀ (j : Nat), j < 4 → r'[j]! = (if j < iter.start.val then r[j]! else {op}) ⦄")
+
+
+def run_full_symcrypt(checker):
+    """SymCrypt's committed Aeneas code (~/lss_symcrypt), callees first as a crate's run
+    goes: the statements a pilot run left unproved, each by the attempt that closes it."""
+    print("=== full: SymCrypt's code, callees first ===")
+    if not os.path.isdir(SYMCRYPT):
+        check(f"{SYMCRYPT} exists", False, "not a directory")
+        return
+    steps = [  # (title, function, statement, attempt label it must close by, or None for any)
+        ("a general spec closes with the constants unfolded, branches split and values compared",
+         "mlkem.ntt.mod_reduce",
+         "∀ (a : Std.U32), a.val < 2 * 3329 → mlkem.ntt.mod_reduce a ⦃ r => r.val = a.val % 3329 ⦄", None),
+        ("a caller's general spec steps through its callee's", "mlkem.ntt.mod_add",
+         "∀ (a : Std.U32) (b : Std.U32), a.val < 3329 → b.val < 3329 → "
+         "mlkem.ntt.mod_add a b ⦃ r => r.val = (a.val + b.val) % 3329 ⦄", None),
+        ("a point spec Lean's recursion limit stops unfolding closes from the function's own general spec",
+         "mlkem.ntt.mod_reduce", "∀ (a : Std.U32), a = 0#u32 → mlkem.ntt.mod_reduce a ⦃ r => r = 0#u32 ⦄", "aeneas:o"),
+        ("a caller's point spec closes through its callee's proved spec", "mlkem.ntt.mod_add",
+         "∀ (a : Std.U32) (b : Std.U32), a = 0#u32 → b < 3329#u32 → mlkem.ntt.mod_add a b ⦃ r => r = b ⦄", None),
+        ("a spec about a crate constant that is a structure closes with it unfolded",
+         "mlkem.key.get_internal_params_from_params",
+         "∀ (params : mlkem.key.Params), params = mlkem.key.Params.MlKem512 → "
+         "mlkem.key.get_internal_params_from_params params ⦃ r => r.params = mlkem.key.Params.MlKem512 ⦄", None),
+        ("a spec past a match on an enum argument closes with its callees opened and the enums split",
+         "mlkem.sizeof_key_format_from_params",
+         "∀ (params : mlkem.key.Params) (format : mlkem.key.Format), format = mlkem.key.Format.PrivateSeed → "
+         "mlkem.sizeof_key_format_from_params params format ⦃ r => r = 64#usize ⦄", "aeneas:u"),
+        ("a function that unwraps a Result is proved, on the axiom Rust's formatter type is",
+         "mlkem.ntt.load_u16_le",
+         "∀ (pb_src : Slice Std.U8) (h : 2 ≤ pb_src.length), ∀ (lss_a0 : _), lss_a0 = (0#usize) → "
+         "mlkem.ntt.load_u16_le pb_src lss_a0 ⦃ r => True ⦄", None),
+    ]
+    for title, fn, stmt, label in steps:
+        pr = checker.try_aeneas(stmt, fn, SYMCRYPT)
+        check(title, pr.proved and (label is None or pr.method == label), f"{pr.method} {pr.error[:400]}")
+    check("the formatter axiom is listed with the proof", any(a.endswith("core.fmt.Formatter") for a in pr.axioms or []),
+          str(pr.axioms))
+    for f, op in (("andnot", "(~~~ self[j]!) &&& other[j]!"), ("xor", "self[j]! ^^^ other[j]!")):
+        pr = checker.try_rec_loop(LANE4_LOOP.format(f=f, op=op), f"sha3.keccak4x.Lane4.{f}_loop", SYMCRYPT)
+        check(f"a loop Aeneas wrote as a recursive function ({f}_loop) is proved as a recursive theorem, "
+              "its measure read off its Range", pr.proved and pr.method == "aeneas:r", pr.error[:400])
+    pr = checker.try_aeneas("∀ (self : sha3.keccak4x.Lane4), ∀ (lss_a0 : _), lss_a0 = self → "
+                            "sha3.keccak4x.Lane4.xor self lss_a0 ⦃ r => ∀ (i : Fin 4), r[i.val]! = 0#u64 ⦄",
+                            "sha3.keccak4x.Lane4.xor", SYMCRYPT)
+    check("the loop's caller steps through the loop's proved spec", pr.proved, pr.error[:400])
+
+
 if static:
     run_static_routing()
     run_static_hammer_closer()
@@ -983,6 +1035,7 @@ else:
         run_full_routing(rust_dir, benches, checker)
         run_full_hammer_closer(rust_dir, checker)
         run_full_context(rust_dir, benches, checker)
+        run_full_symcrypt(checker)
     lean_server.shutdown_all()
 
 print()
