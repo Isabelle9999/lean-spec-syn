@@ -330,6 +330,46 @@ class _FakeGraph:
         return self.defs[n][2]
 
 
+def run_static_callees():
+    import json
+    import tempfile
+    import callgraph
+    import loader
+    from tools import bench
+
+    print("[callees]")
+    g = _FakeGraph("A", {"A.g": (30, ["A.f", "A.o", "A.deep"], False), "A.f": (10, ["A.deep"], False),
+                         "A.o": (5, [], True), "A.deep": (8, [], False), "A.alone": (4, [], False)})
+    benches = [{"name": "rust_" + n.split(".")[1], "lean_name": n} for n in g.defs]
+    with Patch((callgraph, "for_project", lambda p: g), (loader, "load_rust_project", lambda p: benches)):
+        runs = bench._with_callees([{"crate": "A", "bench": "rust_g", "lean_name": "A.g"}], {"A": "/s/a"})
+    check("a set function's callees run after it, its opaque callees and functions it does not call left out",
+          runs == {"A": ["rust_g", "rust_deep", "rust_f"]}, str(runs))
+
+    old_cwd = os.getcwd()
+    tmp = tempfile.mkdtemp()
+    os.chdir(tmp)
+    try:
+        os.makedirs(os.path.join(".lss", "bench", "t"))
+        os.makedirs(os.path.join(".lss", "runs"))
+        with open(os.path.join(".lss", "bench", "t", "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"set": "dev", "units": ["rust_g@A"], "callees": ["rust_f@A"], "paths": {"A": "/s/a"},
+                       "overrides": {}}, f)
+        evs = [{"kind": "run_start", "tag": "t", "project": "/s/a"},
+               {"kind": "llm", "unit": "rust_f", "usd": 0.25, "input_tokens": 9, "output_tokens": 9},
+               {"kind": "unit_result", "unit": "rust_f", "status": "proved_total", "seconds": 5, "proved": 1, "generated": 1},
+               {"kind": "llm", "unit": "rust_g", "usd": 0.5, "input_tokens": 1, "output_tokens": 1},
+               {"kind": "unit_result", "unit": "rust_g", "status": "unknown", "seconds": 7, "proved": 0, "generated": 2}]
+        with open(os.path.join(".lss", "runs", "run_1.events.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(json.dumps(e) for e in evs) + "\n")
+        meta, rows = bench.results("t")
+    finally:
+        os.chdir(old_cwd)
+    check("a callee run only for its caller is not a result: no row, its dollars counted apart",
+          list(rows) == ["rust_g@A"] and rows["rust_g@A"]["status"] == "unknown" and rows["rust_g@A"]["usd"] == 0.5
+          and meta.get("callee_usd") == 0.25, f"{rows} {meta.get('callee_usd')}")
+
+
 def run_static_bench():
     import contextlib
     import io
@@ -570,6 +610,7 @@ if static:
     run_static_metrics()
     run_static_results()
     run_static_cancel()
+    run_static_callees()
     run_static_bench()
 else:
     import lean_server
