@@ -1407,14 +1407,14 @@ def _loop_proof(spec, func, project_dir, llm, lean_checker):
 def _rec_loop_proof(spec, func, project_dir, llm, lean_checker, g, unit):
     """a recursive function's spec (a loop Aeneas wrote as a `partial_fixpoint` function
     among them) as a recursive theorem, lean.try_rec_loop: first with the measures its
-    binders give, then, if that fails, with one the LLM gives (the tool checks a measure
-    but cannot always read it off)."""
+    binders give, then, if only the termination proof failed, with one the LLM gives (the
+    tool checks a measure but cannot always read it off)."""
     text = g.def_text(unit) or ""
     if "partial_fixpoint" not in text or not g.recursive(unit):
         return None
     pr = lean_checker.try_rec_loop(spec["stmt"], func, project_dir, candidate_id=spec["name"])
-    if pr.proved or not llm:
-        return pr if pr.proved else None
+    if pr.proved or not llm or not pr.error.startswith(_lean_mod.REC_MEASURE_FAILED):
+        return pr if pr.proved else None  # a body that fails, or a statement the route cannot state, fails with any measure
     answer = llm._ask(
         f"This Lean 4 theorem about a recursive function (a Rust loop or recursion, translated by Aeneas) "
         f"is not proved yet:\n  theorem {spec['name']} : {spec['stmt']}\n\n"

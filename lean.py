@@ -369,6 +369,11 @@ def check_proof(context, theorems, name, project_dir=None, timeout=None, heartbe
     return verdicts[name], out
 
 
+# try_rec_loop's error starts with this when the termination proof was what failed (the
+# body went through): another measure may then work, as no other change would
+REC_MEASURE_FAILED = "termination: "
+
+
 def _rec_form(tactic):
     """a proof try_rec_loop found (every one of its shapes begins with intros): a recursive
     theorem, stated with the statement's binders before the colon, with or without a
@@ -1051,7 +1056,8 @@ class LeanChecker:
                 last = v.get("detail") or ""
                 if end and "termination" not in last and "decreasing" not in last:
                     break  # the body failed, not the measure: another measure fails alike
-        return ProofResult(proved=False, method="", error=last[:300])
+        measure = "termination" in last or "decreasing" in last
+        return ProofResult(proved=False, method="", error=(REC_MEASURE_FAILED if measure else "") + last[:300])
 
     @events.layer("aeneas")
     def try_loop(self, candidate_stmt, func_name, rust_project_dir, measure, invariant, candidate_id=None):

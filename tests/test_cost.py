@@ -675,7 +675,10 @@ def run_static_rec_loop():
 
         def try_rec_loop(self, stmt, func, project_dir, measures=(), guess=True, candidate_id=None):
             self.calls.append((tuple(measures), guess))
-            return lean.ProofResult(proved=self.prove_with in ("guess" if guess else "", *measures), method="aeneas:r", error="")
+            proved = self.prove_with in ("guess" if guess else "", *measures)
+            why = "error: unsolved goals" if self.prove_with == "body fails" else "failed to prove termination"
+            return lean.ProofResult(proved=proved, method="aeneas:r", error="" if proved else
+                                    (lean.REC_MEASURE_FAILED if self.prove_with != "body fails" else "") + why)
 
     class _LLM:
         def __init__(self):
@@ -688,12 +691,19 @@ def run_static_rec_loop():
     for prove_with, want_calls, want_asked, title in (
             ("guess", [((), True)], 0, "a measure read off the binders needs no LLM request"),
             ("n.val", [((), True), (("n.val",), False)], 1,
-             "when those fail, one LLM request for a measure, tried alone")):
+             "when those fail their termination proof, one LLM request for a measure, tried alone"),
+            ("body fails", [((), True)], 0, "when the body fails, no LLM request: no measure would help")):
         chk, llm = _Checker(prove_with), _LLM()
         with Patch((callgraph, "for_project", lambda p: Rec())):
             pr = synth._loop_proof(spec, "f", "/crate", llm, chk)
-        check(title, pr is not None and pr.proved and chk.calls == want_calls and llm.asked == want_asked,
-              f"{chk.calls} {llm.asked}")
+        check(title, (pr is None) == (prove_with == "body fails") and (pr is None or pr.proved)
+              and chk.calls == want_calls and llm.asked == want_asked, f"{chk.calls} {llm.asked}")
+    pr, _, _ = run(lambda code: _verdict_line("_aeneas_r", False, "elab").replace('"detail": ""',
+                                                                                 '"detail": "failed to prove termination"'))
+    pr_body, _, _ = run(lambda code: _verdict_line("_aeneas_r", False, "elab"))
+    check("the loop route says when only the termination proof failed",
+          pr.error.startswith(lean.REC_MEASURE_FAILED) and not pr_body.error.startswith(lean.REC_MEASURE_FAILED),
+          f"{pr.error[:80]} | {pr_body.error[:80]}")
 
 def run_static_budgets():
     print("=== static: one time budget per split ===")
