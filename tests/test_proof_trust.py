@@ -691,7 +691,9 @@ def run_full_modularity():
     check("weak callee spec: inlining the callee's body rescues it",
           got.get("weak_inline_mod.proof", {}).get("ok") is True, str(got.get("weak_inline_mod.proof")))
 
-    # the same through the pipeline: modular flag on success, blame by name on failure
+    # the same through the pipeline: modular flag on success; with the callee's spec too
+    # weak, the proof that opens the callee (attempt v) closes it, not modular, and names
+    # the callee whose body it needs
     swap_q = f"{g.crate}.records.swap"
     checker = lean.LeanChecker()
     pr = checker.try_aeneas(SWAP_HOARE, "records.swap", rust_dir, candidate_id="mod_swap")
@@ -703,8 +705,9 @@ def run_full_modularity():
     pr = weak.try_aeneas(SWAP_HOARE_HALF1, "records.swap", rust_dir, candidate_id="mod_swap_weak")
     check("pipeline: weak swap spec proved", pr.proved, str(pr)[:300])
     pr = weak.try_aeneas(ORDER_PAIR_GOAL, "records.order_pair", rust_dir, candidate_id="mod_order_pair_weak")
-    check("pipeline: order_pair fails and blames swap's spec by name",
-          not pr.proved and pr.blamed_callees == [swap_q], str(pr)[:300])
+    check("pipeline: with swap's spec too weak, order_pair is proved by opening swap, not modular, naming swap",
+          pr.proved and pr.method == "aeneas:v" and pr.modular is False and pr.needs_callee_body == [swap_q],
+          str(pr)[:300])
 
 
 if static:
