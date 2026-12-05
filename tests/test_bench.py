@@ -62,6 +62,67 @@ def run_static_metrics():
     check("post-completeness is gone", not hasattr(synth, "compute_post_completeness"))
 
 
+def run_static_cancel():
+    import threading
+    import time
+    import lean_server
+    import run
+    import synth
+
+    print("[a timed-out function stops]")
+    ended, swallowed = [], []
+
+    def slow():
+        try:
+            while True:
+                lean_server.cancel_point()  # what every Lean and LLM call does first
+                time.sleep(0.01)
+        except Exception:  # the pipeline's own handlers: Cancelled must pass them
+            swallowed.append(1)
+        finally:
+            ended.append(1)
+    before = threading.active_count()
+    wait, run.CANCEL_WAIT = run.CANCEL_WAIT, 5  # a thread that does not stop fails this in seconds, not an hour
+    try:
+        res = run._with_timeout(slow, 0.1)
+    except RuntimeError as e:
+        res = str(e)
+    finally:
+        run.CANCEL_WAIT = wait
+    check("a function whose time ran out stops at its next Lean or LLM call before the next one starts, "
+          "through the pipeline's except Exception handlers",
+          res == (None, True) and ended == [1] and not swallowed and not lean_server._cancel.is_set(),
+          f"{res} {ended} {swallowed}")
+    time.sleep(0.05)
+    check("and its thread is gone", threading.active_count() <= before, str(threading.active_count()))
+
+    sent = []
+
+    class _Messages:
+        def create(self, **kw):
+            sent.append(kw)
+
+    llm = synth.LLMClient.__new__(synth.LLMClient)
+    llm.c, llm._method_ctx = type("C", (), {"messages": _Messages()})(), ""
+    ran = []
+
+    class _Server:  # what a check runs once it starts
+        def _check(self, *a):
+            ran.append(a)
+    stops = []
+    lean_server._cancel.set()
+    try:
+        for call in (lambda: lean_server.LeanServer.check(_Server(), "x"), lambda: llm._ask("p")):  # type: ignore[arg-type]
+            try:
+                call()
+            except lean_server.Cancelled:
+                stops.append(1)
+    finally:
+        lean_server._cancel.clear()
+    check("a Lean check and an LLM request both stop before they start once the time is up",
+          stops == [1, 1] and not ran and not sent, f"{stops} {ran} {sent}")
+
+
 def _read_events(path):
     import json
     with open(path, encoding="utf-8") as f:
@@ -508,6 +569,7 @@ class Patch:
 if static:
     run_static_metrics()
     run_static_results()
+    run_static_cancel()
     run_static_bench()
 else:
     import lean_server

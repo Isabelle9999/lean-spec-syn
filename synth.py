@@ -14,6 +14,7 @@ import lss_config as _lss_config
 import gate as _gate
 import bounded as _bounded
 import callgraph as _callgraph
+import lean_server as _lean_server
 
 def _key():
     import os
@@ -73,6 +74,7 @@ class LLMClient:
         import time
         for attempt in range(3):
             t0 = time.time()
+            _lean_server.cancel_point()  # Cancelled is a BaseException: the retry below lets it through
             try:
                 r = self.c.messages.create(
                     model="claude-sonnet-4-6",
@@ -94,6 +96,7 @@ class LLMClient:
                             cache_read_input_tokens=cr, cache_creation_input_tokens=cw,
                             usd=usd, wall_s=wall_s, attempt=attempt, ok=True)
                 self._last_response = r.content[0].text
+                _lean_server.cancel_point()
                 return self._last_response
             except Exception as e:
                 events.emit("llm", model="claude-sonnet-4-6", method=self._method_ctx,

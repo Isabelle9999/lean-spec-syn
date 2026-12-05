@@ -12,6 +12,23 @@ from dataclasses import dataclass, field
 import events
 
 
+class Cancelled(BaseException):
+    """raised in a function's worker thread once run.py's time for that function ran
+    out (cancel_units): a BaseException, as asyncio.CancelledError is since Python 3.8,
+    so the pipeline's `except Exception` handlers let it through. the thread stops at
+    its next Lean or LLM call, or as one returns, instead of running on beside the next
+    function on the same Lean server and crate env state."""
+
+
+_cancel = _threading.Event()
+
+
+def cancel_point():
+    """raise Cancelled if the running function's time is up (run._with_timeout)."""
+    if _cancel.is_set():
+        raise Cancelled()
+
+
 @dataclass
 class CheckResult:
     stdout: str
@@ -529,6 +546,12 @@ class LeanServer:
         on the returned CheckResult as new_env. prelude: a command text that runs
         once on top of code's imports and is reused by every later check with the
         same imports and prelude (ignored with env)."""
+        cancel_point()
+        r = self._check(code, timeout, env, prelude)
+        cancel_point()  # a function whose time ran out during the call writes nothing from it
+        return r
+
+    def _check(self, code, timeout, env, prelude):
         self._calls += 1
         if env is not None:
             if self._worker is None:
