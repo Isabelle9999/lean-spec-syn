@@ -369,13 +369,21 @@ def check_proof(context, theorems, name, project_dir=None, timeout=None, heartbe
     return verdicts[name], out
 
 
+def _rec_form(tactic):
+    """a proof try_rec_loop found (every one of its shapes begins with intros): a recursive
+    theorem, stated with the statement's binders before the colon, with or without a
+    termination_by. its admission and replay state it the same way."""
+    return tactic.startswith("intros\n")
+
+
 def _aeneas_budget(tactic):
     """(heartbeats, seconds) for an aeneas-layer proof: hammer's own budget when the
-    tactic calls hammer, so its admission, replay and modularity check get the
-    same budget the proof itself had."""
+    tactic calls hammer, a recursive theorem's (its termination proof too) when it is
+    one, so its admission, replay and modularity check get the same budget the proof
+    itself had."""
     if HAMMER in tactic:
         return _lss_config.proof_cfg()["hammer_heartbeats"], max(90, _lss_config.server_cfg()["hammer_timeout"])
-    return _lss_config.proof_cfg()["aeneas_heartbeats"], 90
+    return _lss_config.proof_cfg()["aeneas_heartbeats"], 120 if _rec_form(tactic) else 90
 
 
 def _aeneas_layer_text():
@@ -824,7 +832,7 @@ class LeanChecker:
         server = _lean_server.get_server(aeneas_dir)
         hide, restore = self._own_step(state, unit, tactic)
         head = f"theorem {name} : {stmt}"
-        if "\ntermination_by" in tactic:  # a recursive theorem (try_rec_loop): its binders before the colon
+        if _rec_form(tactic):  # a recursive theorem (try_rec_loop): its binders before the colon
             binders, rest, _ = stmt_binders(stmt)
             head = f"theorem {name} {' '.join(f'({n} : {t})' for n, t in binders)} : {rest}"
         text = (hide + proof_check_call(f"{head} := by\n  {tactic}", name, heartbeats) +
@@ -1026,14 +1034,14 @@ class LeanChecker:
         shapes.append(f"intros\n  unfold {func_name}{AENEAS_SPLIT}{AENEAS_VALUES}\n  {LOOP_CLOSE}")
         ends = [f"\ntermination_by {m}{d}" for m in [*(loop_measures(binders, rest) if guess else []), *measures]
                 for d in DECREASING] + ([""] if guess else [])
-        heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
+        heartbeats, timeout = _aeneas_budget(shapes[0])  # the budget its admission gets too
         server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
         hide, _ = self._own_step(state, unit, shapes[0])  # every shape unfolds the function
         last = ""
         for shape in shapes:
             for end in ends:
                 r = server.check(hide + proof_check_call(f"theorem _aeneas_r {head} : {rest} := by\n  {shape}{end}",
-                                                         "_aeneas_r", heartbeats), timeout=120, env=state["env"])
+                                                         "_aeneas_r", heartbeats), timeout=timeout, env=state["env"])
                 self.lean_calls += 1
                 v = parse_proof_verdicts((r.stdout or "") + (r.stderr or "")).get("_aeneas_r") or {}
                 events.emit("attempt", unit=func_name, candidate_id=candidate_id, label="r", stage=v.get("stage"),

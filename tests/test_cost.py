@@ -647,6 +647,21 @@ def run_static_rec_loop():
           and "termination_by iter.end.val - iter.start.val" in admit and "lss_register_step lss_admitted_0" in admit
           and state["admitted"] and state["admitted"][0][1] == stmt, admit[:300])
 
+    def wins_bare(code):  # Lean finds the termination itself: no termination_by
+        if "name:lss_admitted_0 " in code:
+            return _verdict_line("lss_admitted_0", True)
+        if "termination_by" not in code:
+            return _verdict_line("_aeneas_r", True)
+        return _verdict_line("_aeneas_r", False, "elab").replace('"detail": ""', '"detail": "failed to prove termination"')
+    pr, sent, state = run(wins_bare)
+    admit = next((c for c in sent if "name:lss_admitted_0 " in c), "")
+    proof = next((x for x in sent if "name:_aeneas_r " in x and "termination_by" not in x), "")
+    check("a proof with no termination_by is admitted in the form it was proved in, binders before the colon",
+          pr.proved and "theorem lss_admitted_0 (iter : core.ops.range.Range Std.Usize)" in admit
+          and "termination_by" not in admit and state["admitted"], admit[:300])
+    check("a recursive theorem's admission gets the time its proof had",
+          lean._aeneas_budget(state["admitted"][0][2] if state["admitted"] else "")[1] == 120 and "intros" in proof)
+
     class NotRec(Rec):
         def def_text(self, n):
             return "def C.f (x : Std.U32) := ok x"
