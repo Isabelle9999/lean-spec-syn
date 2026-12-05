@@ -262,6 +262,17 @@ def run_static():
         callgraph._lean_server.get_server = real
     check("the unit graph is sent with the crate env's own time limit, not the server's 30 s default",
           sent == [callgraph.CRATE_BUILD_TIMEOUT] and callgraph.CRATE_BUILD_TIMEOUT >= 600, str(sent))
+    ctext = ("@[global_simps, irreducible] def C.Q : Std.U32 := eval_global C.Q_body\n"
+             "def C.pure (x : Std.U32) : Std.U32 := x\n"
+             "def C.poly {α : Type} : List α := []\n"
+             "def C.SIZE : Result Std.Usize := ok 4#usize")
+    cunits = [{"name": n, "callees": [], "generic": False, "range": [i, i], "no_eqn": False}
+              for i, n in enumerate(["C.Q", "C.pure", "C.poly", "C.SIZE"], start=1)]
+    cinfo = {"C.Q": {"kind": "global"}, "C.pure": {"kind": "global"}, "C.poly": {"kind": "global"},
+             "C.SIZE": {"kind": "function"}}
+    cg = callgraph.CallGraph(ctext, cunits, manifest_info=cinfo)
+    check("a crate constant is a global that takes no parameters, not a pure function or a computation",
+          [n for n in ("C.Q", "C.pure", "C.poly", "C.SIZE", "C.none") if cg.is_constant(n)] == ["C.Q"])
     text, units, manifest_info = _hand_units()
     g = callgraph.CallGraph(text, units, manifest_info=manifest_info)
 

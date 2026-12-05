@@ -322,10 +322,15 @@ class CallGraph:
         return bool(info.get("is_opaque", False)) if info else False
 
     def is_constant(self, name):
-        """a crate constant that is a value (`def Q : U32 := 3329#u32`), not a computation
-        (one that can fail is a function returning Result)."""
+        """a crate constant that is a value (`def Q : U32 := 3329#u32`): the manifest calls it
+        a global and its definition takes no parameters. not a computation (one that can
+        fail is a function returning Result), and not a definition with parameters, which
+        manifest_from_lean also calls a global when it returns no Result."""
         info = self._manifest_info.get(name)
-        return bool(info) and info.get("kind") == "global"
+        if not info or info.get("kind") != "global":
+            return False
+        head = re.search(r"\bdef\s+[^\s:({\[⦃]+\s*(\S)", self.def_text(name) or "")
+        return bool(head) and head.group(1) == ":"
 
 
 def for_project(project_path):
