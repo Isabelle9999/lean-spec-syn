@@ -941,6 +941,13 @@ class LeanChecker:
         own = self.try_aeneas_own(candidate_stmt, func_name, rust_project_dir, candidate_id)
         if own.proved:
             return own
+        # the checks below run on the env as it is now: when the attempts' call timed out,
+        # the server restarted and try_aeneas_own rebuilt the env, replaying the admitted
+        # proofs, so the env id the attempts used may name another env
+        state = self._aeneas_env_for(rust_project_dir)
+        if not state["ok"]:
+            return ProofResult(proved=False, method="", error=state["error"])
+        hide, _ = self._own_step(state, unit, start)
 
         # h: b's closers, then hammer on each goal they leave; a call of its own,
         # with hammer's time and heartbeats, made only when a and b failed

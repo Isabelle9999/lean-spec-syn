@@ -290,6 +290,24 @@ def run_static_hammer_closer():
     check("when a or b closes the goal, hammer never runs",
           pr.method == "aeneas:a" and not any(lean.HAMMER in x["code"] for x in sent), str(sent)[:200])
 
+    # the attempts' call timed out: the server restarted and the env was rebuilt (a new
+    # env id) by the time the hammer and blame checks run
+    checker = lean.LeanChecker()
+    states = [{"ok": True, "env": 3, "admitted": [], "active": {}, "restarts": 0}]
+    setattr(checker, "_aeneas_env_for", lambda project_dir: states[-1])
+
+    def own_after_rebuild(stmt, func, project_dir, candidate_id=None):
+        states.append({"ok": True, "env": 41, "admitted": [], "active": {}, "restarts": 1})
+        return lean.ProofResult(proved=False, method="", error="")
+    setattr(checker, "try_aeneas_own", own_after_rebuild)
+    fake = FakeServer(lambda code: _verdict_line("_aeneas_a", False, "elab"))
+    with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: _UnitGraph()),
+               (lss_config, "proof_cfg", _proof_cfg(rust_hammer=True))):
+        checker.try_aeneas("stmt", "f", "/crate")
+    h = next((x for x in fake.sent if "name:_aeneas_h " in x["code"]), None)
+    check("after the own-spec attempt rebuilt the env, the hammer runs on the env as it is now",
+          h is not None and h["env"] == 41, str(h)[:200])
+
     pr, sent, _ = run(lambda code: _verdict_line("_aeneas_a", False, "elab"), rust_hammer=False)
     check("with rust_hammer off there is no hammer closer",
           not pr.proved and not any(lean.HAMMER in x["code"] for x in sent), str(sent)[:200])
