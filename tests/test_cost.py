@@ -368,8 +368,13 @@ def run_static_attempts():
     # the crate's constants, branches and values; callees with no spec opened; enum arguments split
     class CallerGraph(_UnitGraph):
         names = {"C.f", "C.g", "C.h", "C.rec", "C.done"}
-        crate_text = ("inductive C.Mode where\n  | A\n  | B\n\ninductive C.Tree where\n  | leaf\n"
-                      "  | node (l r : C.Tree)\n\nstructure C.Pair where\n  x : Nat\n")
+        # as Aeneas writes them (FeatureSuite's Types.lean): a doc comment, the discriminant
+        # attribute, each constructor with its type; and one with bare constructors
+        crate_text = ("/-- [c::Mode]\n    Visibility: public -/\n@[discriminant isize]\ninductive C.Mode where\n"
+                      "| A : C.Mode\n| B : C.Mode\n\n@[discriminant isize]\ninductive C.Tree where\n| leaf : C.Tree\n"
+                      "| node : Std.U32 → C.Tree → C.Tree\n\ninductive C.Bare where\n  | x\n  | y\n\n"
+                      "@[discriminant isize]\ninductive C.Wrap where\n| w : C.Mode → C.Wrap\n\n"
+                      "structure C.Pair where\n  x : Nat\n")
 
         def callees(self, unit):
             return {"C.g", "C.rec", "C.done", "C.h"} if unit == "C.f" else set()
@@ -416,8 +421,8 @@ def run_static_attempts():
     check("with no callee spec, no second attempt opens the same callees",
           "name:_aeneas_u " in code_none and "_aeneas_v" not in code_none, code_none[:200])
     setattr(checker, "_aeneas_env_for", lambda project_dir: state)
-    check("crate_enums: only inductive types whose constructors take nothing",
-          lean.crate_enums(CallerGraph.crate_text) == {"C.Mode"}, str(lean.crate_enums(CallerGraph.crate_text)))
+    check("crate_enums: only inductive types whose constructors take nothing, as Aeneas writes them",
+          lean.crate_enums(CallerGraph.crate_text) == {"C.Mode", "C.Bare"}, str(lean.crate_enums(CallerGraph.crate_text)))
     check("a function with no proved spec of its own is not tried from one",
           not any("name:_aeneas_o " in x["code"] for x in fake.sent) and not pr.proved, str(pr)[:200])
 

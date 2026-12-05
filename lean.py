@@ -236,14 +236,19 @@ LOOP_CLOSE = ("all_goals (try simp only [List.Inhabited_getElem_eq_getElem!, Aen
 # what a recursive call's measure drops by, tried in this order (SymCrypt's own loop proofs:
 # scalar_decr_tac 33 times, agrind 9); none means Lean's own decreasing_by
 DECREASING = ("\ndecreasing_by all_goals scalar_decr_tac", "\ndecreasing_by all_goals (decreasing_by_preprocess; agrind)")
-_ENUM_DECL = re.compile(r"^inductive\s+([\w.]+)\s+where\n((?:\s*\|[^\n]*\n?)+)", re.MULTILINE)
+_ENUM_DECL = re.compile(r"^(?:@\[[^\]\n]*\]\s*)?inductive\s+([\w.]+)\s+where\n((?:[ \t]*\|[^\n]*\n?)+)",
+                        re.MULTILINE)
 
 
 def crate_enums(crate_text):
     """the crate's enums: inductive types whose constructors take nothing (a
-    recursive type would make cases_type* split for ever)."""
+    recursive type would make cases_type* split for ever). Aeneas writes each
+    constructor with its type, `| PrivateSeed : mlkem.key.Format`, after an
+    `@[discriminant isize]` line; a constructor's type is then the enum itself."""
+    def nullary(name, line):
+        return re.fullmatch(rf"\s*\|\s*[\w.']+\s*(?::\s*{re.escape(name)}\s*)?", line)
     return {m.group(1) for m in _ENUM_DECL.finditer(crate_text)
-            if all(re.fullmatch(r"\s*\|\s*[\w.']+\s*", ln) for ln in m.group(2).splitlines() if ln.strip())}
+            if all(nullary(m.group(1), ln) for ln in m.group(2).splitlines() if ln.strip())}
 
 
 # the least time worth giving one proof attempt under a shared time budget
