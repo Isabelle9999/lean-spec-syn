@@ -94,6 +94,10 @@ CALLER_TACTIC = "lss_spec_form\nunfold records.order_pair\n" + CLOSERS
 # looks inside the callee: unfolds swap instead of using its spec
 CALLER_THROUGH_CALLEE = "lss_spec_form\nunfold records.order_pair\nunfold records.swap\n" + CLOSERS
 
+# the axioms the axiom cases depend on, declared outside the checked text
+PLANTED_AXIOMS = ("axiom PlantedTy : Type\naxiom PlantedF : Type → Type\naxiom planted_val : Nat\n"
+                  "axiom planted_fact : (1 : Nat) = 2\n")
+
 # a tactic that fails when either option the checker forces is not in force;
 # defined outside the checked text (the checker only accepts theorems).
 OPTION_PROBE = """
@@ -130,6 +134,17 @@ CHECKER_CASES = [
      "axiom planted_cheat : False\ntheorem planted_ax : 1 = 2 := planted_cheat.elim",
      "planted_ax", 0, False, "not_theorem", "Command.axiom"),
     ("#eval is rejected", "#eval 1", "planted_eval", 0, False, "not_theorem", "Command.eval"),
+    # axioms declared ahead of the checked text (PLANTED_AXIOMS): Aeneas declares Rust's
+    # text formatter `axiom core.fmt.Formatter : Type`, and a function that unwraps uses it
+    ("an axiom that only declares a type is allowed",
+     "theorem planted_tyax : Nonempty (PlantedTy → PlantedTy) := ⟨id⟩", "planted_tyax", 0, True, "ok", ""),
+    ("an axiom that declares a type former (Type → Type) is allowed",
+     "theorem planted_tyfun : Nonempty (PlantedF Nat → PlantedF Nat) := ⟨id⟩", "planted_tyfun", 0, True, "ok", ""),
+    ("an axiom that gives a value is rejected",
+     "theorem planted_valax : planted_val = planted_val := rfl", "planted_valax", 0, False, "axioms", "planted_val (axiom)"),
+    ("an axiom that states a fact is rejected",
+     "theorem planted_factax : (1 : Nat) = 2 := planted_fact", "planted_factax", 0, False, "axioms",
+     "planted_fact (axiom)"),
     ("helper theorems before the named one are allowed",
      "theorem planted_helper : 1 + 1 = 2 := rfl\ntheorem planted_main : 2 = 1 + 1 := planted_helper.symm",
      "planted_main", 0, True, "ok", ""),
@@ -199,8 +214,9 @@ def run_static():
           {"lssParseAll", "lssFirstError"} <= pc_defs, str(sorted(pc_defs)))
     check("wf_gate.lean defines nothing proof_check.lean defines (one env holds both)",
           not (pc_defs & gate_defs), str(sorted(pc_defs & gate_defs)))
-    check("allowed axioms are exactly propext, Classical.choice, Quot.sound",
-          "#[``propext, ``Classical.choice, ``Quot.sound]" in lean.proof_check_text())
+    check("allowed axioms are exactly propext, Classical.choice, Quot.sound, and axioms that only declare a type",
+          "#[``propext, ``Classical.choice, ``Quot.sound]" in lean.proof_check_text()
+          and "| some (.axiomInfo ai) => if lssTypeFormer ai.type then none" in lean.proof_check_text())
     pc = lean.proof_check_text()
     cmds = pc[pc.index("def lssCheckCmds"):pc.index("def lssParseText")]
     check("lss_check_proof replays what the text added through the kernel after elaborating, before the axiom audit",
@@ -267,6 +283,16 @@ def run_static():
 class _FakeGraph:
     crate = "C"
     names = {"C.top", "C.swap", "C.rec", "C.leaf"}
+    crate_text = ""
+
+    def callees(self, unit):
+        return set()
+
+    def def_text(self, unit):
+        return ""
+
+    def is_opaque(self, unit):
+        return False
 
     def callees_outside_scc(self, unit):
         return {"C.top": ["C.leaf", "C.swap"], "C.rec": ["C.swap"]}.get(unit, [])
@@ -492,13 +518,19 @@ def run_static_modularity():
     check("admit records the unit's active step lemma",
           st["active"] == {"C.swap": "lss_admitted_3.comb"} and st["env"] == 1 and len(st["admitted"]) == 1, str(st))
     fake = _FakeServer(lambda code: _verdict_line("lss_admitted_4", True))
-    _with_fake(fake, lambda: checker._aeneas_admit("/p", st, "lss_admitted_4", "stmt", "step*", "C.swap"))
+    _with_fake(fake, lambda: checker._aeneas_admit("/p", st, "lss_admitted_4", "stmt", tactic, "C.swap"))
     sent = fake.sent[0] if fake.sent else ""
     order = [sent.find(x) for x in ["attribute [-step] lss_admitted_3.comb\n", "lss_check_proof",
                                     "attribute [step] lss_admitted_3.comb", "lss_register_step lss_admitted_4"]]
     check("a later spec of the same unit is proved with the unit's own step lemma taken off, put back before "
           "it is registered", sent.startswith("attribute [-step] lss_admitted_3.comb\n") and -1 not in order
           and order == sorted(order), sent[:300])
+    fake = _FakeServer(lambda code: _verdict_line("lss_admitted_5", True))
+    _with_fake(fake, lambda: checker._aeneas_admit("/p", st, "lss_admitted_5", "stmt", "lss_spec_form\n  step*", "C.swap"))
+    sent = fake.sent[0] if fake.sent else ""
+    check("a spec proved by the unit's own step lemma, unfolding nothing, is admitted with that lemma left on",
+          "attribute [-step]" not in sent and "attribute [step]" not in sent and "lss_register_step lss_admitted_5" in sent
+          and len(st["admitted"]) == 3, sent[:300])
     fake = _FakeServer(modular_reply(lambda code: True))
     _with_fake(fake, lambda: checker._modularity(g, {"env": 7, "active": {"C.top": "lss_admitted_5.step",
                                                                            "C.swap": "lss_admitted_0.step"}},
@@ -522,7 +554,7 @@ def run_full():
     server = lean_server.get_server(proj, lss_config.server_cfg())
     check("server started", server._worker is not None)
 
-    text = "import Lean\n" + lean.proof_check_text() + OPTION_PROBE
+    text = "import Lean\n" + lean.proof_check_text() + OPTION_PROBE + PLANTED_AXIOMS
     text += "set_option debug.skipKernelTC true\nset_option Elab.async true\n"
     for _, theorems, name, hb, _, _, _ in CHECKER_CASES:
         text += _call(theorems, name, hb) + "\n"
@@ -659,7 +691,9 @@ def run_full_modularity():
     check("weak callee spec: inlining the callee's body rescues it",
           got.get("weak_inline_mod.proof", {}).get("ok") is True, str(got.get("weak_inline_mod.proof")))
 
-    # the same through the pipeline: modular flag on success, blame by name on failure
+    # the same through the pipeline: modular flag on success; with the callee's spec too
+    # weak, the proof that opens the callee (attempt v) closes it, not modular, and names
+    # the callee whose body it needs
     swap_q = f"{g.crate}.records.swap"
     checker = lean.LeanChecker()
     pr = checker.try_aeneas(SWAP_HOARE, "records.swap", rust_dir, candidate_id="mod_swap")
@@ -671,8 +705,9 @@ def run_full_modularity():
     pr = weak.try_aeneas(SWAP_HOARE_HALF1, "records.swap", rust_dir, candidate_id="mod_swap_weak")
     check("pipeline: weak swap spec proved", pr.proved, str(pr)[:300])
     pr = weak.try_aeneas(ORDER_PAIR_GOAL, "records.order_pair", rust_dir, candidate_id="mod_order_pair_weak")
-    check("pipeline: order_pair fails and blames swap's spec by name",
-          not pr.proved and pr.blamed_callees == [swap_q], str(pr)[:300])
+    check("pipeline: with swap's spec too weak, order_pair is proved by opening swap, not modular, naming swap",
+          pr.proved and pr.method == "aeneas:v" and pr.modular is False and pr.needs_callee_body == [swap_q],
+          str(pr)[:300])
 
 
 if static:

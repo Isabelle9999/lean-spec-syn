@@ -14,6 +14,7 @@ import lss_config as _lss_config
 import gate as _gate
 import bounded as _bounded
 import callgraph as _callgraph
+import lean_server as _lean_server
 
 def _key():
     import os
@@ -73,6 +74,7 @@ class LLMClient:
         import time
         for attempt in range(3):
             t0 = time.time()
+            _lean_server.cancel_point()  # Cancelled is a BaseException: the retry below lets it through
             try:
                 r = self.c.messages.create(
                     model="claude-sonnet-4-6",
@@ -94,6 +96,7 @@ class LLMClient:
                             cache_read_input_tokens=cr, cache_creation_input_tokens=cw,
                             usd=usd, wall_s=wall_s, attempt=attempt, ok=True)
                 self._last_response = r.content[0].text
+                _lean_server.cancel_point()
                 return self._last_response
             except Exception as e:
                 events.emit("llm", model="claude-sonnet-4-6", method=self._method_ctx,
@@ -231,6 +234,12 @@ class LLMClient:
                 "  ∀ {T : Type} (OrdInst : <Crate>.Ord T) [LinearOrder T] (hcmp : ∀ a b, OrdInst.cmp a b = ok (if a < b then\n"
                 "  <Crate>.Ordering.Less else if a = b then <Crate>.Ordering.Equal else <Crate>.Ordering.Greater)) ..., f OrdInst ... ⦃ r => P r ⦄\n"
                 "- Arithmetic can fail: a + b returns Result, not a plain value\n"
+                "- write at least one theorem that gives the result for every input the function accepts\n"
+                "  (e.g. r.val = (a.val + b.val) % 3329): a caller is proved through such a theorem, and one\n"
+                "  about a single input (a = 0 → ...) does not help it\n"
+                "- a crate constant defined as a value (def Q : Std.U32 := 3329#u32) may be used (Q.val); one\n"
+                "  defined as a Result (def SIZE : Result Std.Usize := ...) is a computation: write its value\n"
+                "- write field names as the type defines them; a Range's are start and end (iter.end, not iter.end_)\n"
                 "- Vec type is alloc.vec.Vec Std.U32, not Vec or List\n"
                 "- to state a property of a recursive crate type (a list, a tree), define a helper\n"
                 "  before the theorems that turns it into a Lean value, then use it in the statement.\n"
@@ -1361,7 +1370,7 @@ def _loop_proof(spec, func, project_dir, llm, lean_checker):
         return None
     unit = func if func in g.names else f"{g.crate}.{func}"
     if f"{unit}.body" not in g.names:
-        return None
+        return _rec_loop_proof(spec, func, project_dir, llm, lean_checker, g, unit)
     if _lean_mod.loop_state_type(g.def_text(unit) or "") is None:  # try_loop could not state the proof: ask nothing
         return None
     text = llm._ask(
@@ -1392,6 +1401,38 @@ def _loop_proof(spec, func, project_dir, llm, lean_checker):
         return None
     pr = lean_checker.try_loop(spec["stmt"], func, project_dir, answer["measure"], answer["invariant"],
                                candidate_id=spec["name"])
+    return pr if pr.proved else None
+
+
+def _rec_loop_proof(spec, func, project_dir, llm, lean_checker, g, unit):
+    """a recursive function's spec (a loop Aeneas wrote as a `partial_fixpoint` function
+    among them) as a recursive theorem, lean.try_rec_loop: first with the measures its
+    binders give, then, if only the termination proof failed, with one the LLM gives (the
+    tool checks a measure but cannot always read it off)."""
+    text = g.def_text(unit) or ""
+    if "partial_fixpoint" not in text or not g.recursive(unit):
+        return None
+    pr = lean_checker.try_rec_loop(spec["stmt"], func, project_dir, candidate_id=spec["name"])
+    if pr.proved or not llm or not pr.error.startswith(_lean_mod.REC_MEASURE_FAILED):
+        return pr if pr.proved else None  # a body that fails, or a statement the route cannot state, fails with any measure
+    answer = llm._ask(
+        f"This Lean 4 theorem about a recursive function (a Rust loop or recursion, translated by Aeneas) "
+        f"is not proved yet:\n  theorem {spec['name']} : {spec['stmt']}\n\n"
+        + (f"Its helper definitions:\n{spec['helpers']}\n\n" if spec.get("helpers") else "") +
+        f"The function:\n{text}\n\n"
+        "Aeneas proves it as a recursive theorem whose binders are the statement's ∀ variables, with "
+        "`termination_by M`: M is a natural number, written in those variables, that gets smaller at every "
+        "recursive call (for a loop over `iter : Range Usize` it is `iter.end.val - iter.start.val`).\n"
+        'Return only JSON: {"measure": "..."}') or ""
+    m = re.search(r"\{[^{}]*\}", answer)
+    try:
+        measure = json.loads(m.group(0)).get("measure") if m else None
+    except json.JSONDecodeError:
+        measure = None
+    if not isinstance(measure, str) or not measure.strip():
+        return None
+    pr = lean_checker.try_rec_loop(spec["stmt"], func, project_dir, measures=(measure.strip(),),
+                                   guess=False, candidate_id=spec["name"])
     return pr if pr.proved else None
 
 
@@ -1675,6 +1716,22 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                     print(f"  [g4] {spec['name']}: all layers failed, unproved")
                 spec["status"] = "unproved"
                 _verdict(spec, status="unproved", method="")  # the statement is kept for replaying closers
+
+        # a spec proved later in the pass may give an earlier, unproved spec of the same
+        # function (lean.try_aeneas_own: a point spec from the general one): once more each
+        if source == "rust-aeneas" and _lss_config.proof_cfg()["aeneas_layer"] \
+                and any(sp["status"] == "proved" for sp in specs):
+            for spec in specs:
+                if spec["status"] != "unproved":
+                    continue
+                with events.context(candidate_id=spec["name"]):
+                    pr = lean_checker.try_aeneas_own(spec["stmt"], func, project_dir, candidate_id=spec["name"])
+                    if pr.proved:
+                        spec.update(status="proved", method=pr.method, proof=pr.proof_text, axioms=pr.axioms,
+                                    modular=pr.modular, needs_callee_body=pr.needs_callee_body)
+                        if verbose:
+                            print(f"  [g4] {spec['name']}: proved (aeneas) from the function's own spec")
+                        _verdict(spec, status="proved", method=pr.method)
 
     # pbt: final check for unproved specs
     for spec in specs:

@@ -47,6 +47,12 @@ def _start_log():
     builtins.print = tee
 
 
+# how long a timed-out function may take to reach its next Lean or LLM call: longer
+# than any one call (a Lean command stops by 600 s, the crate env's limit; an LLM
+# request by the SDK's 600 s read timeout, retried twice)
+CANCEL_WAIT = 3600
+
+
 def _with_timeout(fn, timeout):
     result = [None]
     exc = [None]
@@ -56,6 +62,8 @@ def _with_timeout(fn, timeout):
     def worker():
         try:
             result[0] = fn()
+        except _lean_server.Cancelled:
+            pass  # stopped after its time ran out; the caller already reports the timeout
         except Exception as e:
             exc[0] = e
         finally:
@@ -67,6 +75,17 @@ def _with_timeout(fn, timeout):
     finished = done.wait(timeout=timeout)
 
     if not finished:
+        # stop the function before the next one starts: a thread left running would share
+        # the Lean server and the crate env state with it. it stops at its next Lean or
+        # LLM call, or as one returns
+        _lean_server._cancel.set()
+        try:
+            stopped = done.wait(timeout=CANCEL_WAIT)
+        finally:
+            _lean_server._cancel.clear()
+        if not stopped:
+            raise RuntimeError("a timed-out function did not stop at a Lean or LLM call; "
+                               "the run stops rather than let it share the server with the next one")
         return None, True
 
     if exc[0] is not None:

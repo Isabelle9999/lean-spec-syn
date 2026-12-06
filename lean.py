@@ -214,6 +214,43 @@ HAMMER = "hammer { disableGrind := true }"
 # goals a shifted index leaves (`(x :: l)[i] = y` from `l[i - 1]? = some y`)
 AENEAS_CLOSE = ("all_goals (try simp)\n  all_goals (try simp_lists [*])\n  "
                 "all_goals first | (simp_all; done) | (simp_all <;> scalar_tac; done) | (agrind; done) | grind")
+# a step* left at a branch splits it and steps on, twice (an `if` inside a do block)
+AENEAS_SPLIT = "\n  all_goals (try split)\n  all_goals (try step*)" * 2
+# the crate's constants unfolded: Aeneas tags every global @[global_simps] (Std/Global.lean),
+# a computed one (`SIZEOF_X : Result Usize := 2#usize * 32#usize`) included
+AENEAS_GLOBALS = "\n  try simp only [global_simps] at *"
+# an equality of two scalars stated on their values (Aeneas Std/Scalar/Core.lean eq_equiv):
+# grind takes `r = a` bit by bit (U32.bv_eq_imp_eq is a grind ext lemma) and fails where
+# `r.val = a.val` closes
+AENEAS_VALUES = "\n  all_goals (try simp only [Aeneas.Std.UScalar.eq_equiv, Aeneas.Std.IScalar.eq_equiv])"
+# closers for a recursive loop's goals, in Aeneas's tactic-guide order
+# (documentation/skills/aeneas-tactics-quickref): `l[i]` read as `l[i]!` at *, then
+# simp_lists [*], then agrind, grind, scalar_tac. the plain `simp` of AENEAS_CLOSE rewrites
+# `r[x]!` to `(↑r)[x]?.getD default` (List.getElem!_eq_getElem?_getD) and the loop's own
+# hypothesis, stated with `r[x]!`, no longer matches; Aeneas switches that lemma and
+# getElem!_pos off for the same reason (Tactic/Setup.lean, #setup_aeneas_simps)
+_GETELEM = "-List.getElem!_eq_getElem?_getD, -getElem!_pos, List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq"
+LOOP_CLOSE = ("all_goals (try simp only [List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq] at *)\n  "
+              "all_goals (try simp_lists [*])\n  all_goals (try split_conjs)\n  all_goals first | (agrind; done) "
+              f"| (grind; done) | (scalar_tac; done) | (simp_all [{_GETELEM}]; done)")
+# what a recursive call's measure drops by, tried in this order (SymCrypt's own loop proofs:
+# scalar_decr_tac 33 times, agrind 9); none means Lean's own decreasing_by
+DECREASING = ("\ndecreasing_by all_goals scalar_decr_tac", "\ndecreasing_by all_goals (decreasing_by_preprocess; agrind)")
+_ENUM_DECL = re.compile(r"^(?:@\[[^\]\n]*\]\s*)?inductive\s+([\w.]+)\s+where\n((?:[ \t]*\|[^\n]*\n?)+)",
+                        re.MULTILINE)
+
+
+def crate_enums(crate_text):
+    """the crate's enums: inductive types whose constructors take nothing (a
+    recursive type would make cases_type* split for ever). Aeneas writes each
+    constructor with its type, `| PrivateSeed : mlkem.key.Format`, after an
+    `@[discriminant isize]` line; a constructor's type is then the enum itself."""
+    def nullary(name, line):
+        return re.fullmatch(rf"\s*\|\s*[\w.']+\s*(?::\s*{re.escape(name)}\s*)?", line)
+    return {m.group(1) for m in _ENUM_DECL.finditer(crate_text)
+            if all(nullary(m.group(1), ln) for ln in m.group(2).splitlines() if ln.strip())}
+
+
 # the least time worth giving one proof attempt under a shared time budget
 MIN_TRY = 5
 
@@ -332,13 +369,26 @@ def check_proof(context, theorems, name, project_dir=None, timeout=None, heartbe
     return verdicts[name], out
 
 
+# try_rec_loop's error starts with this when the termination proof was what failed (the
+# body went through): another measure may then work, as no other change would
+REC_MEASURE_FAILED = "termination: "
+
+
+def _rec_form(tactic):
+    """a proof try_rec_loop found (every one of its shapes begins with intros): a recursive
+    theorem, stated with the statement's binders before the colon, with or without a
+    termination_by. its admission and replay state it the same way."""
+    return tactic.startswith("intros\n")
+
+
 def _aeneas_budget(tactic):
     """(heartbeats, seconds) for an aeneas-layer proof: hammer's own budget when the
-    tactic calls hammer, so its admission, replay and modularity check get the
-    same budget the proof itself had."""
+    tactic calls hammer, a recursive theorem's (its termination proof too) when it is
+    one, so its admission, replay and modularity check get the same budget the proof
+    itself had."""
     if HAMMER in tactic:
         return _lss_config.proof_cfg()["hammer_heartbeats"], max(90, _lss_config.server_cfg()["hammer_timeout"])
-    return _lss_config.proof_cfg()["aeneas_heartbeats"], 90
+    return _lss_config.proof_cfg()["aeneas_heartbeats"], 120 if _rec_form(tactic) else 90
 
 
 def _aeneas_layer_text():
@@ -654,7 +704,7 @@ class LeanChecker:
                 "open Aeneas Aeneas.Std Result ControlFlow Error\n" +
                 proof_check_text() + "\n" + _aeneas_layer_text()), selector
 
-    def _aeneas_build_env(self, project_dir):
+    def _aeneas_build_env(self, project_dir, retry=True):
         """fresh env = crate text + the options and Aeneas opens the benches' own
         lean_code + lean_preamble use + the aeneas layer, then the crate's namespace
         entered, in the pinned aeneas project (a bench's own `open <crate>` inside it
@@ -688,7 +738,14 @@ class LeanChecker:
         ok = r.rc == 0 and r.new_env is not None
         if not ok:
             errs = _errors(combined)
-            print(f"  aeneas env build failed: {(errs[0] if errs else combined.strip())[:200]}")
+            # a failure Lean names (an error in the crate) is the crate's; one it does not
+            # (a time-out, a crashed or memory-killed REPL on a loaded machine) is tried once more
+            why = (f"rc {r.rc}, timed out {r.timed_out}, memory-killed {r.mem_killed}, "
+                   f"server restarts {server.stats()['restarts']}")
+            print(f"  aeneas env build failed ({why}): {(errs[0] if errs else combined.strip())[:200]}")
+            if retry and (r.timed_out or r.mem_killed or r.restarted or not errs):
+                return self._aeneas_build_env(project_dir, retry=False)
+            combined = f"{why}: {combined}"
         state = {"env": r.new_env, "env0": r0.new_env, "crate": g.crate, "admitted": [], "active": {}, "helpers": {},
                  "restarts": server.stats()["restarts"], "ok": ok, "error": combined[:300]}
         self._aeneas_env[project_dir] = state
@@ -753,16 +810,20 @@ class LeanChecker:
         return "\n\n".join(body for h, body in known.items() if h in used)
 
     @staticmethod
-    def _own_step(state, unit):
-        """(hide, restore) commands around a proof of a spec of `unit`: the unit's own
-        step lemma is taken off while the proof runs, so step* goes through the
-        recursive call by the theorem being proved (Aeneas's tutorial pattern,
-        Tutorial/Solutions.lean) and not by a spec proved earlier for the same function
-        (a zero-index list_nth_mut spec left `tl = Cons ?x ?tl` open on every later
-        list_nth_mut spec). put back before a proved spec is registered, so
-        lss_register_step combines or keeps exactly as it would."""
+    def _own_step(state, unit, tactic):
+        """(hide, restore) commands around a proof of a spec of `unit` by `tactic`: when the
+        tactic unfolds the function, the unit's own step lemma is taken off while the proof
+        runs, so step* goes through the recursive call by the theorem being proved (Aeneas's
+        tutorial pattern, Tutorial/Solutions.lean) and not by a spec proved earlier for the
+        same function (a zero-index list_nth_mut spec left `tl = Cons ?x ?tl` open on every
+        later list_nth_mut spec). a tactic that unfolds nothing (try_aeneas_own) steps the
+        function's own call, by that lemma, so it stays on: hidden, step* takes the theorem
+        being proved and Lean rejects it as non-terminating. put back before a proved spec
+        is registered, so lss_register_step combines or keeps exactly as it would."""
         own = state["active"].get(unit)
-        return (f"attribute [-step] {own}\n", f"\nattribute [step] {own}") if own else ("", "")
+        if not own or not re.search(r"^\s*unfold\b", tactic, re.M):
+            return "", ""
+        return f"attribute [-step] {own}\n", f"\nattribute [step] {own}"
 
     def _aeneas_admit(self, project_dir, state, name, stmt, tactic, unit):
         """extend the crate's env once with the winning proof, @[step]-registered.
@@ -774,8 +835,12 @@ class LeanChecker:
         aeneas_dir = _lss_config.project_dir("aeneas")
         heartbeats, timeout = _aeneas_budget(tactic)
         server = _lean_server.get_server(aeneas_dir)
-        hide, restore = self._own_step(state, unit)
-        text = (hide + proof_check_call(f"theorem {name} : {stmt} := by\n  {tactic}", name, heartbeats) +
+        hide, restore = self._own_step(state, unit, tactic)
+        head = f"theorem {name} : {stmt}"
+        if _rec_form(tactic):  # a recursive theorem (try_rec_loop): its binders before the colon
+            binders, rest, _ = stmt_binders(stmt)
+            head = f"theorem {name} {' '.join(f'({n} : {t})' for n, t in binders)} : {rest}"
+        text = (hide + proof_check_call(f"{head} := by\n  {tactic}", name, heartbeats) +
                 restore + f"\nlss_register_step {name}")
         r = server.check(text, timeout=timeout, env=state["env"])
         self.lean_calls += 1
@@ -823,7 +888,27 @@ class LeanChecker:
             # recursion through the theorem being proved, and what is left closes with simp
             # (a helper is a simp lemma), then simp_lists [*], then the closers
             ("p", f"{start}\n  step*\n  {AENEAS_CLOSE}"),
+            # the crate's constants unfolded, branches split, equalities on values
+            ("q", f"{start}{AENEAS_GLOBALS}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"),
         ]
+        # callees opened with the function (those with code, not recursive, not a loop):
+        # u those with no spec to step through, v also those with one, for a spec that does
+        # not apply here: step* takes the newest @[step] lemma that matches the call and
+        # leaves the preconditions it cannot show as goals, never trying an older one
+        # (Aeneas Tactic/Step/Step.lean:1119-1138, 849-886), so a callee whose only spec is
+        # a point spec (params = MlKem512 → ...) blocks a caller that unfolding it does not.
+        # enum arguments split, since step* does not split a `match` on one
+        openable = [c for c in sorted(g.callees(unit)) if c != unit and g.def_text(c) and not g.is_opaque(c)
+                    and not g.recursive(c) and f"{c}.body" not in g.names]
+        no_spec = [c for c in openable if c not in state["active"]]
+        enums = [t for t in sorted(crate_enums(g.crate_text))
+                 if re.search(r"(?<![\w.])" + re.escape(t) + r"(?![\w.])", candidate_stmt)]
+        cases = f"\n  all_goals (try cases_type* {' '.join(enums)})" if enums else ""
+        for label, callees in (("u", no_spec), ("v", openable)):
+            if (callees or enums) and (label == "u" or callees != no_spec):
+                attempts.append((label, f"lss_spec_form\n  try subst_vars\n  unfold {' '.join([func_name, *callees])}"
+                                        f"{cases}{AENEAS_GLOBALS}\n  all_goals (try step*){AENEAS_SPLIT}{AENEAS_VALUES}"
+                                        f"\n  {AENEAS_CLOSE}"))
         if f"{unit}.body" in g.names:
             # a loop (Aeneas's `loop` combinator, never recursive itself) opened once: what
             # holds when the loop stops at once (Std/Primitives.lean's `loop` equation)
@@ -840,7 +925,7 @@ class LeanChecker:
         full += (f"\nset_option maxHeartbeats {heartbeats} in\n"
                  f"theorem _aeneas_{label_c} : {candidate_stmt} := by\n  {tactic_c}")
 
-        hide, _ = self._own_step(state, unit)
+        hide, _ = self._own_step(state, unit, start)  # every attempt unfolds the function
         r = server.check(hide + full, timeout=90 + 30 * (len(proofs) - 2), env=state["env"])
         self.lean_calls += 1
         combined = (r.stdout or "") + (r.stderr or "")
@@ -853,7 +938,7 @@ class LeanChecker:
                 continue
             goals.append(goal)
             events.emit("open_goal", unit=func_name, candidate_id=candidate_id,
-                        head=goal.get("head", "?"))
+                        head=goal.get("head", "?"), text=goal.get("text", "")[:4000])
 
         verdicts = parse_proof_verdicts(combined)
 
@@ -861,6 +946,21 @@ class LeanChecker:
             v = verdicts.get(f"_aeneas_{label}")
             if v and v.get("ok"):
                 return self._aeneas_proved(rust_project_dir, g, unit, candidate_stmt, label, tactic, v)
+        for label, tactic in proofs:
+            v = verdicts.get(f"_aeneas_{label}") or {}
+            events.emit("attempt", unit=func_name, candidate_id=candidate_id, label=label, stage=v.get("stage"),
+                        detail=(v.get("detail") or "")[:4000], axioms=v.get("axioms", []))
+
+        own = self.try_aeneas_own(candidate_stmt, func_name, rust_project_dir, candidate_id)
+        if own.proved:
+            return own
+        # the checks below run on the env as it is now: when the attempts' call timed out,
+        # the server restarted and try_aeneas_own rebuilt the env, replaying the admitted
+        # proofs, so the env id the attempts used may name another env
+        state = self._aeneas_env_for(rust_project_dir)
+        if not state["ok"]:
+            return ProofResult(proved=False, method="", error=state["error"])
+        hide, _ = self._own_step(state, unit, start)
 
         # h: b's closers, then hammer on each goal they leave; a call of its own,
         # with hammer's time and heartbeats, made only when a and b failed
@@ -876,9 +976,88 @@ class LeanChecker:
             state = self._aeneas_env_for(rust_project_dir)  # a hammer timeout restarts the server
 
         blamed = self._blame(g, state, unit, candidate_stmt, attempts[1][1])
-        # what step* left, not the last closer's complaint about it
-        error = ("open goal: " + goals[0].get("text", "")[:300]) if goals else combined.strip()[:200]
+        # what step* left, not the last closer's complaint about it; a goal's hypotheses come
+        # before its target, so a long goal keeps its end: the target and the nearest hypotheses
+        left = goals[0].get("text", "") if goals else ""
+        error = ("open goal: " + (left if len(left) <= 1200 else "…" + left[-1200:])) if goals else combined.strip()[:200]
         return ProofResult(proved=False, method="", error=error, blamed_callees=blamed)
+
+    @events.layer("aeneas")
+    def try_aeneas_own(self, candidate_stmt, func_name, rust_project_dir, candidate_id=None):
+        """a spec of a function that already has a proved spec, from that spec: no
+        unfold, step* takes the function's own @[step] lemma (a point spec, `a = 0 →
+        mod_reduce a ⦃ r = 0 ⦄`, from the general one, where unfolding hits Lean's
+        recursion limit). tried only when the function has one: with none, step* would
+        take the theorem being proved."""
+        state = self._aeneas_env_for(rust_project_dir)
+        g = _callgraph.for_project(rust_project_dir)
+        unit = func_name if func_name in g.names else f"{g.crate}.{func_name}"
+        if not state["ok"] or unit not in state["active"]:
+            return ProofResult(proved=False, method="", error="no proved spec of the function to start from")
+        tactic = f"lss_spec_form\n  try subst_vars{AENEAS_GLOBALS}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"
+        heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
+        server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
+        r = server.check(proof_check_call(f"theorem _aeneas_o : {candidate_stmt} := by\n  {tactic}", "_aeneas_o",
+                                          heartbeats), timeout=90, env=state["env"])
+        self.lean_calls += 1
+        v = parse_proof_verdicts((r.stdout or "") + (r.stderr or "")).get("_aeneas_o") or {}
+        events.emit("attempt", unit=func_name, candidate_id=candidate_id, label="o", stage=v.get("stage"),
+                    detail=(v.get("detail") or "")[:4000], axioms=v.get("axioms", []))
+        if v.get("ok"):
+            return self._aeneas_proved(rust_project_dir, g, unit, candidate_stmt, "o", tactic, v)
+        return ProofResult(proved=False, method="", error=(v.get("detail") or "")[:300])
+
+    @events.layer("aeneas")
+    def try_rec_loop(self, candidate_stmt, func_name, rust_project_dir, measures=(), guess=True, candidate_id=None):
+        """a spec of a recursive function, a loop Aeneas wrote as one (`partial_fixpoint`)
+        included, as a recursive theorem: Aeneas's Pattern A (documentation/proof-strategies.md,
+        Loop Reasoning; tests/lean/Tutorial/Solutions.lean zero_loop_spec). the statement's
+        binders go before the colon so `termination_by` can name them; step* takes the
+        recursive call by the theorem itself. a loop over a Range steps its `next` and splits
+        on start < end first (the termination pitfall: a step at the top recursing before
+        the split). measures: read off the binders (loop_measures), then `measures`, then
+        none (Lean finds a structural one); `guess` False skips the first."""
+        g = _callgraph.for_project(rust_project_dir)
+        unit = func_name if func_name in g.names else f"{g.crate}.{func_name}"
+        text = g.def_text(unit) or ""
+        binders, rest, ok = stmt_binders(candidate_stmt)
+        if "partial_fixpoint" not in text or not g.recursive(unit) or not ok or not binders:
+            return ProofResult(proved=False, method="", error="not a recursive function this route can state")
+        state = self._aeneas_env_for(rust_project_dir)
+        if not state["ok"]:
+            return ProofResult(proved=False, method="", error=state["error"])
+        head = " ".join(f"({n} : {t})" for n, t in binders)
+        ranges = [n for n, t in binders if re.match(r"(?:Aeneas\.Std\.)?core\.ops\.range\.Range\b", t)]
+        shapes = []
+        if ranges and "core.iter.range.IteratorRange.next" in text:
+            x = ranges[0]
+            shapes.append(f"intros\n  unfold {func_name}\n  step as ⟨o, iter1, h_next, h_end1⟩\n"
+                          f"  by_cases hlt : {x}.start.val < {x}.end.val\n"
+                          "  all_goals simp only [hlt, ↓reduceIte, if_true, if_false, not_false_eq_true] at h_next\n"
+                          "  all_goals obtain ⟨h_o, h_start1⟩ := h_next\n  all_goals rw [h_o]\n  all_goals (try simp only)\n"
+                          f"  all_goals (try step*){AENEAS_SPLIT}{AENEAS_VALUES}\n  {LOOP_CLOSE}")
+        shapes.append(f"intros\n  unfold {func_name}{AENEAS_SPLIT}{AENEAS_VALUES}\n  {LOOP_CLOSE}")
+        ends = [f"\ntermination_by {m}{d}" for m in [*(loop_measures(binders, rest) if guess else []), *measures]
+                for d in DECREASING] + ([""] if guess else [])
+        heartbeats, timeout = _aeneas_budget(shapes[0])  # the budget its admission gets too
+        server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
+        hide, _ = self._own_step(state, unit, shapes[0])  # every shape unfolds the function
+        last = ""
+        for shape in shapes:
+            for end in ends:
+                r = server.check(hide + proof_check_call(f"theorem _aeneas_r {head} : {rest} := by\n  {shape}{end}",
+                                                         "_aeneas_r", heartbeats), timeout=timeout, env=state["env"])
+                self.lean_calls += 1
+                v = parse_proof_verdicts((r.stdout or "") + (r.stderr or "")).get("_aeneas_r") or {}
+                events.emit("attempt", unit=func_name, candidate_id=candidate_id, label="r", stage=v.get("stage"),
+                            detail=(v.get("detail") or "")[:4000], axioms=v.get("axioms", []), termination=end.strip())
+                if v.get("ok"):
+                    return self._aeneas_proved(rust_project_dir, g, unit, candidate_stmt, "r", shape + end, v)
+                last = v.get("detail") or ""
+                if end and "termination" not in last and "decreasing" not in last:
+                    break  # the body failed, not the measure: another measure fails alike
+        measure = "termination" in last or "decreasing" in last
+        return ProofResult(proved=False, method="", error=(REC_MEASURE_FAILED if measure else "") + last[:300])
 
     @events.layer("aeneas")
     def try_loop(self, candidate_stmt, func_name, rust_project_dir, measure, invariant, candidate_id=None):
@@ -914,7 +1093,7 @@ class LeanChecker:
                   + AENEAS_CLOSE.replace("\n  ", "\n    ") + "\n  · first | rfl | simp | simp_all")
         heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
         server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
-        r = server.check(self._own_step(state, unit)[0] +
+        r = server.check(self._own_step(state, unit, tactic)[0] +
                          proof_check_call(f"theorem _aeneas_loop : {candidate_stmt} := by\n  {tactic}", "_aeneas_loop",
                                           heartbeats), timeout=120, env=state["env"])
         self.lean_calls += 1
@@ -957,9 +1136,34 @@ class LeanChecker:
                 parts.append(g.def_text(c) or "")
         i = g.scc_of(name)
         group = sorted(g.sccs[i] - {name}) if i is not None else []
-        parts += [g.def_text(m) or "" for m in group] + [g.def_text(name) or ""]
+        own = g.def_text(name) or ""
+        parts += [g.def_text(m) or "" for m in group] + [own]
+        if "partial_fixpoint" in own and g.recursive(name):
+            parts.append(f"-- {name} is a loop (or recursion) Aeneas wrote as a recursive function: a spec of it is "
+                         "its invariant over its own arguments, e.g. for a loop over `iter : Range Usize` writing "
+                         "an array: hypotheses `iter.end.val = N`, `iter.start.val ≤ N`, and the result at each "
+                         "position j < N given before `iter.start` (unchanged) and from it on (processed)")
         body = "\n\n".join(p for p in parts if p)
-        return "\n\n".join(_types_named(g.crate_text, body) + [body])
+        return "\n\n".join(_types_named(g.crate_text, body) + self._library_types(project_dir, body) + [body])
+
+    def _library_types(self, project_dir, text):
+        """the definitions of the Aeneas library types `text` names (`core.ops.range.Range`:
+        its fields are `start` and `end`), as Lean prints them in the crate's env, each
+        asked once per crate; [] while the env is not built."""
+        state = self._aeneas_env.get(project_dir)
+        if not state or not state.get("ok"):
+            return []
+        known = state.setdefault("library_types", {})
+        server = None
+        for n in sorted(set(re.findall(r"(?<![\w.])(core\.(?:[a-z_]\w*\.)*[A-Z]\w*)(?![\w.])", text))):
+            if n not in known:
+                server = server or _lean_server.get_server(_lss_config.project_dir("aeneas"))
+                r = server.check(f"#print {n}", timeout=60, env=state["env"])
+                self.lean_calls += 1
+                info = "\n".join(m["text"] for m in (r.messages or []) if m.get("severity") == "info")
+                known[n] = info if re.match(r"(?:@\[[^\]]*\]\s*)?(?:structure|inductive)\b", info) else ""
+        return [f"-- library type {n}:\n{known[n]}" for n in sorted(known)
+                if known[n] and re.search(rf"(?<![\w.]){re.escape(n)}(?![\w.])", text)]
 
     def _modular_check(self, state, unit, stmt, tactic, abstract, inline):
         """one ∀-abstraction variant (lss_modular): `abstract` is [(callee, spec
@@ -973,7 +1177,7 @@ class LeanChecker:
         first, _, rest = tactic.partition("\n")
         flat = first.strip() + ("\n" + textwrap.dedent(rest) if rest else "")
         abs_txt = ", ".join(f"{c} {lemma or '_'}" for c, lemma in abstract)
-        text = (self._own_step(state, unit)[0] + f'lss_modular {tag} unit:{unit} stmt:"{_escape_lean_str(stmt)}" '
+        text = (self._own_step(state, unit, tactic)[0] + f'lss_modular {tag} unit:{unit} stmt:"{_escape_lean_str(stmt)}" '
                 f'tactic:"{_escape_lean_str(flat)}" abstract:[{abs_txt}] inline:[{", ".join(inline)}] '
                 f'heartbeats:{heartbeats}')
         r = server.check(text, timeout=timeout, env=state["env"])
@@ -1067,25 +1271,50 @@ def binder_groups(text):
         i = j
 
 
-def stmt_binder_names(stmt):
-    """the names a statement's leading ∀ binders bind, in order, over every `∀ ... ,`."""
-    names, rest = [], stmt.strip()
+def stmt_binders(stmt):
+    """([(name, type)], rest, ok) of a statement's leading ∀ binders, over every
+    `∀ ... ,` (`_` for a binder written without a type); ok is False when a binder
+    could not be read, and rest is then not the statement's body."""
+    out, rest = [], stmt.strip()
     while rest.startswith("∀") or rest.startswith("forall"):
         rest = rest[1:] if rest.startswith("∀") else rest[len("forall"):]
         groups, rest = binder_groups(rest)
         if not groups:  # `∀ x y, ...` or `∀ x y : T, ...` without brackets
             m = re.match(r"\s*([^,(]+),", rest)
             if not m:
-                break
-            names += m.group(1).split(":", 1)[0].split()
+                return out, rest, False
+            names, _, ty = m.group(1).partition(":")
+            out += [(n, ty.strip() or "_") for n in names.split()]
             rest = rest[m.end():].strip()
             continue
-        names += [n for ns, _ in groups for n in ns]
+        out += [(n, t) for ns, t in groups for n in ns]
         rest = rest.lstrip()
         if not rest.startswith(","):
-            break
+            return out, rest, False
         rest = rest[1:].strip()
-    return names
+    return out, rest, True
+
+
+def loop_measures(binders, rest):
+    """natural numbers a recursive loop's arguments shrink by, read off its binders and
+    hypotheses: `x.end.val - x.start.val` for a Range `x` (through a StepBy's `iter` too),
+    `n - x.val` for a scalar `x` the statement bounds by `x.val ≤ n` or `x.val < n`
+    (the shapes of most of SymCrypt's own loop measures)."""
+    out = []
+    for n, t in binders:
+        if re.match(r"(?:Aeneas\.Std\.)?core\.ops\.range\.Range\b", t):
+            out.append(f"{n}.end.val - {n}.start.val")
+        elif re.match(r"(?:Aeneas\.Std\.)?core\.iter\.adapters\.step_by\.StepBy\s+\(?(?:Aeneas\.Std\.)?core\.ops\.range\.Range", t):
+            out.append(f"{n}.iter.end.val - {n}.iter.start.val")
+        else:
+            for m in re.finditer(rf"(?<![\w.]){re.escape(n)}\.val\s*(?:≤|<=|<)\s*(\d+|[A-Za-z_][\w.]*\.val)", rest):
+                out.append(f"{m.group(1)} - {n}.val")
+    return list(dict.fromkeys(out))
+
+
+def stmt_binder_names(stmt):
+    """the names a statement's leading ∀ binders bind, in order, over every `∀ ... ,`."""
+    return [n for n, _ in stmt_binders(stmt)[0]]
 
 
 def loop_state_type(def_text):

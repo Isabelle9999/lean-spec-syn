@@ -62,6 +62,67 @@ def run_static_metrics():
     check("post-completeness is gone", not hasattr(synth, "compute_post_completeness"))
 
 
+def run_static_cancel():
+    import threading
+    import time
+    import lean_server
+    import run
+    import synth
+
+    print("[a timed-out function stops]")
+    ended, swallowed = [], []
+
+    def slow():
+        try:
+            while True:
+                lean_server.cancel_point()  # what every Lean and LLM call does first
+                time.sleep(0.01)
+        except Exception:  # the pipeline's own handlers: Cancelled must pass them
+            swallowed.append(1)
+        finally:
+            ended.append(1)
+    before = threading.active_count()
+    wait, run.CANCEL_WAIT = run.CANCEL_WAIT, 5  # a thread that does not stop fails this in seconds, not an hour
+    try:
+        res = run._with_timeout(slow, 0.1)
+    except RuntimeError as e:
+        res = str(e)
+    finally:
+        run.CANCEL_WAIT = wait
+    check("a function whose time ran out stops at its next Lean or LLM call before the next one starts, "
+          "through the pipeline's except Exception handlers",
+          res == (None, True) and ended == [1] and not swallowed and not lean_server._cancel.is_set(),
+          f"{res} {ended} {swallowed}")
+    time.sleep(0.05)
+    check("and its thread is gone", threading.active_count() <= before, str(threading.active_count()))
+
+    sent = []
+
+    class _Messages:
+        def create(self, **kw):
+            sent.append(kw)
+
+    llm = synth.LLMClient.__new__(synth.LLMClient)
+    llm.c, llm._method_ctx = type("C", (), {"messages": _Messages()})(), ""
+    ran = []
+
+    class _Server:  # what a check runs once it starts
+        def _check(self, *a):
+            ran.append(a)
+    stops = []
+    lean_server._cancel.set()
+    try:
+        for call in (lambda: lean_server.LeanServer.check(_Server(), "x"), lambda: llm._ask("p")):  # type: ignore[arg-type]
+            try:
+                call()
+            except lean_server.Cancelled:
+                stops.append(1)
+    finally:
+        lean_server._cancel.clear()
+    check("a Lean check and an LLM request both stop before they start once the time is up",
+          stops == [1, 1] and not ran and not sent, f"{stops} {ran} {sent}")
+
+
 def _read_events(path):
     import json
     with open(path, encoding="utf-8") as f:
@@ -269,6 +330,46 @@ class _FakeGraph:
         return self.defs[n][2]
 
 
+def run_static_callees():
+    import json
+    import tempfile
+    import callgraph
+    import loader
+    from tools import bench
+
+    print("[callees]")
+    g = _FakeGraph("A", {"A.g": (30, ["A.f", "A.o", "A.deep"], False), "A.f": (10, ["A.deep"], False),
+                         "A.o": (5, [], True), "A.deep": (8, [], False), "A.alone": (4, [], False)})
+    benches = [{"name": "rust_" + n.split(".")[1], "lean_name": n} for n in g.defs]
+    with Patch((callgraph, "for_project", lambda p: g), (loader, "load_rust_project", lambda p: benches)):
+        runs = bench._with_callees([{"crate": "A", "bench": "rust_g", "lean_name": "A.g"}], {"A": "/s/a"})
+    check("a set function's callees run after it, its opaque callees and functions it does not call left out",
+          runs == {"A": ["rust_g", "rust_deep", "rust_f"]}, str(runs))
+
+    old_cwd = os.getcwd()
+    tmp = tempfile.mkdtemp()
+    os.chdir(tmp)
+    try:
+        os.makedirs(os.path.join(".lss", "bench", "t"))
+        os.makedirs(os.path.join(".lss", "runs"))
+        with open(os.path.join(".lss", "bench", "t", "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"set": "dev", "units": ["rust_g@A"], "callees": ["rust_f@A"], "paths": {"A": "/s/a"},
+                       "overrides": {}}, f)
+        evs = [{"kind": "run_start", "tag": "t", "project": "/s/a"},
+               {"kind": "llm", "unit": "rust_f", "usd": 0.25, "input_tokens": 9, "output_tokens": 9},
+               {"kind": "unit_result", "unit": "rust_f", "status": "proved_total", "seconds": 5, "proved": 1, "generated": 1},
+               {"kind": "llm", "unit": "rust_g", "usd": 0.5, "input_tokens": 1, "output_tokens": 1},
+               {"kind": "unit_result", "unit": "rust_g", "status": "unknown", "seconds": 7, "proved": 0, "generated": 2}]
+        with open(os.path.join(".lss", "runs", "run_1.events.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(json.dumps(e) for e in evs) + "\n")
+        meta, rows = bench.results("t")
+    finally:
+        os.chdir(old_cwd)
+    check("a callee run only for its caller is not a result: no row, its dollars counted apart",
+          list(rows) == ["rust_g@A"] and rows["rust_g@A"]["status"] == "unknown" and rows["rust_g@A"]["usd"] == 0.5
+          and meta.get("callee_usd") == 0.25, f"{rows} {meta.get('callee_usd')}")
+
+
 def run_static_bench():
     import contextlib
     import io
@@ -329,16 +430,25 @@ def run_static_bench():
             with contextlib.redirect_stdout(io.StringIO()):
                 bench.run("dev", "base", bench._overrides(["proof.rust_hammer=true", "proof.split_seconds=60"]),
                           checker=_Builds())
-            one_each = all(a.count("--bench") == 1 and a[a.index("--bench") + 1] in {b for _, b in dev_keys}
-                           for a, _ in calls)
+            by_crate = {a[a.index("--rust-project") + 1]: a[a.index("--bench") + 1:a.index("--force-full")]
+                        for a, _ in calls}
             argv, env = calls[0] if calls else ([], {})
-            check("each function runs in its own process, with the tag, the overrides and the tag's own cache",
-                  len(calls) == len(dev_keys) and one_each and "--force-full" in argv
-                  and argv[argv.index("--rust-project") + 1] in ("/s/a", "/s/b")
+            with open(os.path.join(".lss", "bench", "base", "meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            dev_a = [b for c, b in sorted(dev_keys) if c == "A"]
+            want_a = dev_a + (["rust_f"] if "rust_g" in dev_a and "rust_f" not in dev_a else [])
+            check("each crate runs in one process, its set functions first, then the functions they call, "
+                  "with the tag, the overrides and the tag's own cache",
+                  len(calls) == len({c for c, _ in dev_keys}) and "--force-full" in argv
+                  and by_crate.get("/s/a", []) == want_a
+                  and by_crate.get("/s/b", []) == [b for c, b in sorted(dev_keys) if c == "B"]
                   and env.get("LSS_BENCH_TAG") == "base"
                   and env.get("LSS_CACHE_PATH") == os.path.join(".lss", "bench", "base", "cache.json")
                   and json.loads(env.get("LSS_OVERRIDES", "{}")) == {"proof": {"rust_hammer": True, "split_seconds": 60}},
-                  str(calls))
+                  f"{calls} {dev_keys}")
+            check("a callee run only for its caller is listed apart and not counted",
+                  meta.get("callees") == [f"{b}@A" for b in want_a if b not in dev_a]
+                  and sorted(meta["units"]) == sorted(f"{b}@{c}" for c, b in dev_keys), str(meta))
             n = len(calls)
             try:
                 bench.run("dev", "base", {}, checker=_Builds())
@@ -499,6 +609,8 @@ class Patch:
 if static:
     run_static_metrics()
     run_static_results()
+    run_static_cancel()
+    run_static_callees()
     run_static_bench()
 else:
     import lean_server

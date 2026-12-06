@@ -97,6 +97,28 @@ def run_static():
                    func_name="f", project_dir="/tmp", source="rust-aeneas")
     check("rust unit: aeneas runs before try_proof", checker.calls == ["aeneas"], str(checker.calls))
 
+    # a spec proved later in the pass gives an earlier one of the same function
+    class _Later(_StubChecker):
+        def try_aeneas(self, stmt, func, project_dir, candidate_id=None):
+            self.calls.append(f"aeneas:{candidate_id}")
+            return lean.ProofResult(proved=candidate_id == "general", method="aeneas:q", error="")
+
+        def try_proof(self, lean_env, stmt, func_name=None, project_dir=None):
+            return lean.ProofResult(proved=False, method="", error="")
+
+        def try_aeneas_own(self, stmt, func, project_dir, candidate_id=None):
+            self.calls.append(f"own:{candidate_id}")
+            return lean.ProofResult(proved=True, method="aeneas:o", error="")
+    checker = _Later()
+    point = {"name": "point", "stmt": "forall n, n = 0 -> f n = f n", "status": "pending", "method": ""}
+    general = {"name": "general", "stmt": "forall n, f n = f n", "status": "pending", "method": ""}
+    out = synth.validate([point, general], "def f (n : Nat) : Nat := n", [], checker,
+                         func_name="f", project_dir="/tmp", source="rust-aeneas")
+    check("an unproved spec is tried again from a spec of the same function proved after it",
+          [c for c in checker.calls if c != "hammer"] == ["aeneas:point", "aeneas:general", "own:point"]
+          and [sp["status"] for sp in out] == ["proved", "proved"] and out[0]["method"] == "aeneas:o",
+          f"{checker.calls} {[(sp['name'], sp['status'], sp['method']) for sp in out]}")
+
     lss_config.proof_cfg = orig
 
 
@@ -520,6 +542,9 @@ class _FakeGraph:
     sccs = [{"C.f"}, {"C.g"}]
 
     def can_diverge(self, n):
+        return False
+
+    def is_constant(self, n):
         return False
 
     def recursive(self, n):

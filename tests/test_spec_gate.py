@@ -200,6 +200,44 @@ def run_static():
     check("gate.py has no _fix_aeneas_spec-style regex fixups left in synth.py",
           not hasattr(synth, "_fix_aeneas_spec"))
 
+    # the names a Rust spec may not use: every crate function, not a crate constant that is a value
+    import callgraph
+    import lean_server
+
+    class _G:
+        crate = "C"
+        names = {"C.f", "C.g", "C.Q", "C.SIZE"}
+
+        def is_constant(self, n):
+            return n == "C.Q"  # C.SIZE : Result Usize is a computation
+
+        def can_diverge(self, n):
+            return False
+
+        def recursive(self, n):
+            return False
+
+    class _S:
+        sent = []
+
+        def check(self, code, env=None, timeout=None):
+            self.sent.append(code)
+            return lean_server.CheckResult(stdout="", stderr="", rc=0, via="repl", timed_out=False)
+
+    class _C:
+        def _aeneas_env_for(self, p):
+            return {"ok": True, "env": 3, "env0": 2, "crate": "C", "error": ""}
+    srv = _S()
+    old = (callgraph.for_project, lean_server.get_server)
+    callgraph.for_project, lean_server.get_server = (lambda p: _G()), (lambda *a, **k: srv)
+    try:
+        gate.check_candidate(_C(), "theorem t : True := sorry", "f", "", "/p", "rust-aeneas")
+    finally:
+        callgraph.for_project, lean_server.get_server = old
+    call = next((c for c in srv.sent if "lss_wf_gate" in c), "")
+    check("a Rust spec may name a crate constant that is a value, not a crate function or a computed constant",
+          "manifest:[C.SIZE, C.f, C.g]" in call, call[-200:])
+
     import strategies
     norm = strategies.normalize_call
     check("a call on a struct literal gets the normal form the full test gates", norm(RAW_SWAP, "records.swap") == NORMAL_SWAP,

@@ -110,6 +110,36 @@ def run_static_routing():
         check(f"crate env with rust_hammer={on}: Hammer imported and its selector set" if on else
               "crate env with rust_hammer=False: no Hammer", has == on, text[:80])
 
+    # a crate env build Lean names no error for (a time-out on a loaded machine) is tried once more
+    import io
+    import contextlib
+
+    class _Flaky(FakeServer):
+        def __init__(self, fail, stderr=""):
+            super().__init__()
+            self.fail, self.err = fail, stderr
+
+        def check(self, code, timeout=None, env=None, prelude=""):
+            self.sent.append({"code": code, "env": env})
+            if self.fail > 0 and env is None:
+                self.fail -= 1
+                return lean_server.CheckResult(stdout="", stderr=self.err, rc=1, via="repl", new_env=None,
+                                               timed_out=not self.err)
+            return lean_server.CheckResult(stdout="", stderr="", rc=0, via="repl", new_env=99)
+    for fail, err, want_ok, want_builds, title in (
+            (1, "", True, 2, "a crate env build that times out is tried once more, and then kept"),
+            (2, "", False, 2, "a crate env build that times out twice fails, saying why"),
+            (1, ":3:1: error: unknown identifier 'x'\n", False, 1,
+             "a crate env build Lean names an error for is not tried again")):
+        flaky, out = _Flaky(fail, err), io.StringIO()
+        with Patch((lean_server, "get_server", lambda *a, **k: flaky), (callgraph, "for_project", lambda p: _Graph())), \
+                contextlib.redirect_stdout(out):
+            st = lean.LeanChecker()._aeneas_build_env("/crate")
+        builds = sum(1 for x in flaky.sent if x["env"] is None)
+        check(title, st["ok"] == want_ok and builds == want_builds
+              and (want_ok or "timed out" in st["error"] or "unknown identifier" in st["error"])
+              and "aeneas env build failed (rc 1, timed out" in out.getvalue(), f"{st} {builds} {out.getvalue()[:300]}")
+
     fake = FakeServer(lambda code: _verdict_line("t", True))
     checker, state = _routed_checker(fake)
     with Patch((lean_server, "get_server", lambda *a, **k: fake)):
@@ -199,6 +229,16 @@ def run_static_routing():
 class _UnitGraph:
     crate = "C"
     names = {"C.f"}
+    crate_text = ""
+
+    def callees(self, unit):
+        return set()
+
+    def def_text(self, unit):
+        return ""
+
+    def is_opaque(self, unit):
+        return False
 
     def callees_outside_scc(self, unit):
         return []
@@ -249,6 +289,24 @@ def run_static_hammer_closer():
     pr, sent, _ = run(a_wins, rust_hammer=True)
     check("when a or b closes the goal, hammer never runs",
           pr.method == "aeneas:a" and not any(lean.HAMMER in x["code"] for x in sent), str(sent)[:200])
+
+    # the attempts' call timed out: the server restarted and the env was rebuilt (a new
+    # env id) by the time the hammer and blame checks run
+    checker = lean.LeanChecker()
+    states = [{"ok": True, "env": 3, "admitted": [], "active": {}, "restarts": 0}]
+    setattr(checker, "_aeneas_env_for", lambda project_dir: states[-1])
+
+    def own_after_rebuild(stmt, func, project_dir, candidate_id=None):
+        states.append({"ok": True, "env": 41, "admitted": [], "active": {}, "restarts": 1})
+        return lean.ProofResult(proved=False, method="", error="")
+    setattr(checker, "try_aeneas_own", own_after_rebuild)
+    fake = FakeServer(lambda code: _verdict_line("_aeneas_a", False, "elab"))
+    with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: _UnitGraph()),
+               (lss_config, "proof_cfg", _proof_cfg(rust_hammer=True))):
+        checker.try_aeneas("stmt", "f", "/crate")
+    h = next((x for x in fake.sent if "name:_aeneas_h " in x["code"]), None)
+    check("after the own-spec attempt rebuilt the env, the hammer runs on the env as it is now",
+          h is not None and h["env"] == 41, str(h)[:200])
 
     pr, sent, _ = run(lambda code: _verdict_line("_aeneas_a", False, "elab"), rust_hammer=False)
     check("with rust_hammer off there is no hammer closer",
@@ -304,11 +362,107 @@ def run_static_attempts():
     check("a loop's body is part of its loop, never a callee its proof is checked without",
           pr.proved and pr.modular is True and not pr.needs_callee_body and not any("lss_modular" in x["code"] for x in sent),
           f"{pr} {[x['code'][:60] for x in sent]}"[:400])
-    goal = '{"head":"Aeneas.Std.WP.spec","text":"⊢ (x :: l)[i] = y"}'
-    pr, _ = run(lambda code: f"warning: LSS_GOALS {goal}\n" + "error: grind failed\n"
-                + _verdict_line("_aeneas_a", False, "elab"), _UnitGraph())
+    goal = '{"head":"Aeneas.Std.WP.spec","text":"h : i < l.length\\n⊢ (x :: l)[i] = y"}'
+    import events
+    seen = []
+    with Patch((events, "emit", lambda kind, **f: seen.append((kind, f)))):
+        pr, _ = run(lambda code: f"warning: LSS_GOALS {goal}\n" + "error: grind failed\n"
+                    + _verdict_line("_aeneas_a", False, "elab").replace('"detail": ""', '"detail": "grind failed: ⊢ False"'),
+                    _UnitGraph())
+    check("a run's events keep each open goal with its hypotheses, and each attempt's stage and detail",
+          any(k == "open_goal" and f.get("text") == "h : i < l.length\n⊢ (x :: l)[i] = y" for k, f in seen)
+          and any(k == "attempt" and f.get("label") == "a" and f.get("stage") == "elab"
+                  and f.get("detail") == "grind failed: ⊢ False" for k, f in seen), str(seen)[:500])
     check("a failed proof reports the goal left, not the last closer's error",
-          not pr.proved and pr.error.startswith("open goal: ⊢ (x :: l)[i] = y") and "grind" not in pr.error, pr.error)
+          not pr.proved and pr.error.startswith("open goal: h : i < l.length\n⊢ (x :: l)[i] = y") and "grind" not in pr.error,
+          pr.error)
+    long_goal = json.dumps({"head": "Aeneas.Std.WP.spec",
+                            "text": "\n".join(f"h{i} : i < l.length + {i}" for i in range(200)) + "\n⊢ (x :: l)[i] = y"})
+    pr, _ = run(lambda code: f"warning: LSS_GOALS {long_goal}\n" + _verdict_line("_aeneas_a", False, "elab"), _UnitGraph())
+    check("a long goal's report keeps its target, after the hypotheses nearest it",
+          pr.error.startswith("open goal: …") and pr.error.endswith("h199 : i < l.length + 199\n⊢ (x :: l)[i] = y")
+          and len(pr.error) < 1300, pr.error[-200:])
+
+    # the crate's constants, branches and values; callees with no spec opened; enum arguments split
+    class CallerGraph(_UnitGraph):
+        names = {"C.f", "C.g", "C.h", "C.rec", "C.done"}
+        # as Aeneas writes them (FeatureSuite's Types.lean): a doc comment, the discriminant
+        # attribute, each constructor with its type; and one with bare constructors
+        crate_text = ("/-- [c::Mode]\n    Visibility: public -/\n@[discriminant isize]\ninductive C.Mode where\n"
+                      "| A : C.Mode\n| B : C.Mode\n\n@[discriminant isize]\ninductive C.Tree where\n| leaf : C.Tree\n"
+                      "| node : Std.U32 → C.Tree → C.Tree\n\ninductive C.Bare where\n  | x\n  | y\n\n"
+                      "@[discriminant isize]\ninductive C.Wrap where\n| w : C.Mode → C.Wrap\n\n"
+                      "structure C.Pair where\n  x : Nat\n")
+
+        def callees(self, unit):
+            return {"C.g", "C.rec", "C.done", "C.h"} if unit == "C.f" else set()
+
+        def def_text(self, unit):
+            return "" if unit == "C.h" else "def x := 1"
+
+        def recursive(self, unit):
+            return unit == "C.rec"
+
+    import io
+    import contextlib
+    stmt = "∀ (m : C.Mode) (t : C.Tree) (p : C.Pair), C.f m t p ⦃ r => r = 64#usize ⦄"
+    checker = lean.LeanChecker()
+    state = {"ok": True, "env": 3, "admitted": [], "active": {"C.done": "lss_admitted_7"}, "restarts": 0}
+    setattr(checker, "_aeneas_env_for", lambda project_dir: state)
+    fake = FakeServer(lambda code: _verdict_line("_aeneas_a", False, "elab"))
+    with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: CallerGraph()),
+               (lss_config, "proof_cfg", _proof_cfg(rust_hammer=False))), contextlib.redirect_stdout(io.StringIO()):
+        pr = checker.try_aeneas(stmt, "f", "/crate")
+    code = (fake.sent[0]["code"] if fake.sent else "").replace("\\n", "\n")
+    q_part = code.split("name:_aeneas_q", 1)[0].rsplit("theorem _aeneas_q", 1)[-1]
+    u_part = code.split("name:_aeneas_u", 1)[0].rsplit("theorem _aeneas_u", 1)[-1].split(":= by", 1)[-1]
+    check("constants unfolded, branches split and equalities taken on values, then the closers",
+          "unfold f\n  try simp only [global_simps] at *\n  step*\n  all_goals (try split)" in q_part
+          and "Aeneas.Std.UScalar.eq_equiv" in q_part and "(agrind; done) | grind" in q_part, q_part[:400])
+    check("callees with no spec of their own are opened with the function, enum arguments split",
+          "unfold f C.g\n  all_goals (try cases_type* C.Mode)\n  try simp only [global_simps] at *\n"
+          "  all_goals (try step*)" in u_part, u_part[:300])
+    check("a recursive callee, one with a proved spec, one with no code and a type that is not an enum are left alone",
+          "C.rec" not in u_part and "C.done" not in u_part and "C.h" not in u_part
+          and "C.Tree" not in u_part and "C.Pair" not in u_part, u_part[:300])
+    v_part = code.split("name:_aeneas_v", 1)[0].rsplit("theorem _aeneas_v", 1)[-1].split(":= by", 1)[-1]
+    check("a callee with a spec is opened too, in an attempt after the one that keeps its spec",
+          "unfold f C.done C.g\n  all_goals (try cases_type* C.Mode)\n" in v_part and "C.rec" not in v_part
+          and "C.h" not in v_part and 0 <= code.find("theorem _aeneas_u") < code.find("theorem _aeneas_v"), v_part[:300])
+    state_none = dict(state, active={})
+    setattr(checker, "_aeneas_env_for", lambda project_dir: state_none)
+    fake_none = FakeServer(lambda code: _verdict_line("_aeneas_a", False, "elab"))
+    with Patch((lean_server, "get_server", lambda *a, **k: fake_none), (callgraph, "for_project", lambda p: CallerGraph()),
+               (lss_config, "proof_cfg", _proof_cfg(rust_hammer=False))), contextlib.redirect_stdout(io.StringIO()):
+        checker.try_aeneas(stmt, "f", "/crate")
+    code_none = fake_none.sent[0]["code"] if fake_none.sent else ""
+    check("with no callee spec, no second attempt opens the same callees",
+          "name:_aeneas_u " in code_none and "_aeneas_v" not in code_none, code_none[:200])
+    setattr(checker, "_aeneas_env_for", lambda project_dir: state)
+    check("crate_enums: only inductive types whose constructors take nothing, as Aeneas writes them",
+          lean.crate_enums(CallerGraph.crate_text) == {"C.Mode", "C.Bare"}, str(lean.crate_enums(CallerGraph.crate_text)))
+    check("a function with no proved spec of its own is not tried from one",
+          not any("name:_aeneas_o " in x["code"] for x in fake.sent) and not pr.proved, str(pr)[:200])
+
+    # a point spec from the function's own proved spec: no unfold, its own lemma not hidden
+    state["active"]["C.f"] = "lss_admitted_3"
+
+    def o_wins(code):
+        if "name:lss_admitted_0 " in code:
+            return _verdict_line("lss_admitted_0", True)
+        return _verdict_line("_aeneas_o", True) if "name:_aeneas_o " in code else _verdict_line("_aeneas_a", False, "elab")
+    fake = FakeServer(o_wins)
+    with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: CallerGraph()),
+               (lss_config, "proof_cfg", _proof_cfg(rust_hammer=False))), contextlib.redirect_stdout(io.StringIO()):
+        pr = checker.try_aeneas(stmt, "f", "/crate")
+    o = next((x for x in fake.sent if "name:_aeneas_o " in x["code"]), {"code": ""})
+    o_code = o["code"].replace("\\n", "\n")
+    check("a spec of a function that has a proved spec is tried from it: no unfold, its lemma left on",
+          pr.proved and pr.method == "aeneas:o" and "unfold" not in o_code.split("theorem _aeneas_o", 1)[-1]
+          and "attribute [-step]" not in o_code, f"{pr} {o_code[:300]}")
+    admit = next((x["code"] for x in fake.sent if "name:lss_admitted_0 " in x["code"]), "")
+    check("a spec proved from the function's own spec is admitted with that spec left on",
+          admit and "attribute [-step]" not in admit and state["admitted"][-1][1] == stmt, admit[:300])
 
 
 def run_static_loop():
@@ -423,6 +577,133 @@ class _SketchLLM:
     def _ask(self, prompt):
         return "by\n" + "".join(f"  have h{i} : {i} = {i} := sorry\n" for i in range(4)) + "  simp_all"
 
+
+def run_static_rec_loop():
+    print("=== static: a recursive loop proved as a recursive theorem ===")
+    import io
+    import contextlib
+    import lean
+    import lean_server
+    import lss_config
+    import callgraph
+    import synth
+
+    stmt = ("∀ (iter : core.ops.range.Range Std.Usize) (r : Std.Array Std.U64 4#usize), ∀ (k : Std.Usize), "
+            "iter.end.val = 4 → k.val ≤ 7 → C.f iter r k ⦃ r' => True ⦄")
+    binders, rest, ok = lean.stmt_binders(stmt)
+    check("a statement's leading binders over every ∀, with their types, and its body",
+          ok and binders == [("iter", "core.ops.range.Range Std.Usize"), ("r", "Std.Array Std.U64 4#usize"),
+                             ("k", "Std.Usize")] and rest.startswith("iter.end.val = 4 →"), f"{binders} {rest}")
+    check("measures read off the binders: a Range's end minus start, a bounded scalar's bound minus it",
+          lean.loop_measures(binders, rest) == ["iter.end.val - iter.start.val", "7 - k.val"],
+          str(lean.loop_measures(binders, rest)))
+    check("a binder that cannot be read leaves the statement unsplit", not lean.stmt_binders("∀ (x : Nat) y")[2])
+
+    class Rec(_UnitGraph):
+        names = {"C.f"}
+
+        def def_text(self, n):
+            return ("def C.f (iter : core.ops.range.Range Std.Usize) (r : Std.Array Std.U64 4#usize) (k : Std.Usize) :=\n"
+                    "  do let (o, iter1) ← core.iter.range.IteratorRange.next core.iter.range.StepUsize iter\n"
+                    "  C.f iter1 r k\npartial_fixpoint")
+
+        def recursive(self, n):
+            return True
+
+    def run(reply, graph=None, **kw):
+        checker = lean.LeanChecker()
+        state = {"ok": True, "env": 3, "admitted": [], "active": {}, "restarts": 0}
+        setattr(checker, "_aeneas_env_for", lambda project_dir: state)
+        fake = FakeServer(reply)
+        with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: graph or Rec()),
+                   (lss_config, "proof_cfg", _proof_cfg(rust_hammer=False))), contextlib.redirect_stdout(io.StringIO()):
+            pr = checker.try_rec_loop(stmt, "f", "/crate", **kw)
+        return pr, [x["code"].replace("\\n", "\n") for x in fake.sent], state
+
+    pr, sent, _ = run(lambda code: _verdict_line("_aeneas_r", False, "elab", ()).replace('"detail": ""',
+                                                                                       '"detail": "failed to prove termination"'))
+    first = sent[0] if sent else ""
+    check("the binders go before the colon and a Range loop steps its next, then splits on start < end",
+          "theorem _aeneas_r (iter : core.ops.range.Range Std.Usize) (r : Std.Array Std.U64 4#usize) (k : Std.Usize) : "
+          "iter.end.val = 4 →" in first and "step as ⟨o, iter1, h_next, h_end1⟩" in first
+          and "by_cases hlt : iter.start.val < iter.end.val" in first and "all_goals rw [h_o]" in first, first[:600])
+    check("the closers read l[i] as l[i]! and keep the getD and getElem!_pos rewrites off",
+          "simp_lists [*]" in first and "(agrind; done)" in first and "-List.getElem!_eq_getElem?_getD" in first
+          and "-getElem!_pos" in first and "all_goals (try simp)" not in first, first[-600:])
+    ends = [c.rsplit(":= by", 1)[-1].split("\ntermination_by", 1)[-1] if "termination_by" in c else "" for c in sent]
+    check("each measure is tried with scalar_decr_tac, then agrind, then Lean finds one; both shapes",
+          len(sent) == 2 * (2 * 2 + 1) and ends[0].startswith(" iter.end.val - iter.start.val\ndecreasing_by all_goals scalar_decr_tac")
+          and ends[1].startswith(" iter.end.val - iter.start.val\ndecreasing_by all_goals (decreasing_by_preprocess; agrind)")
+          and ends[2].startswith(" 7 - k.val") and ends[4] == "", str(ends)[:500])
+    pr, sent, _ = run(lambda code: _verdict_line("_aeneas_r", False, "elab"))
+    check("when the body fails, the other measures are not tried", len(sent) == 2, str(len(sent)))
+
+    def wins(code):
+        return _verdict_line("lss_admitted_0", True) if "name:lss_admitted_0 " in code else _verdict_line("_aeneas_r", True)
+    pr, sent, state = run(wins)
+    admit = next((c for c in sent if "name:lss_admitted_0 " in c), "")
+    check("a proof found is admitted as the same recursive theorem, binders before the colon, with its measure",
+          pr.proved and pr.method == "aeneas:r" and "theorem lss_admitted_0 (iter : core.ops.range.Range Std.Usize)" in admit
+          and "termination_by iter.end.val - iter.start.val" in admit and "lss_register_step lss_admitted_0" in admit
+          and state["admitted"] and state["admitted"][0][1] == stmt, admit[:300])
+
+    def wins_bare(code):  # Lean finds the termination itself: no termination_by
+        if "name:lss_admitted_0 " in code:
+            return _verdict_line("lss_admitted_0", True)
+        if "termination_by" not in code:
+            return _verdict_line("_aeneas_r", True)
+        return _verdict_line("_aeneas_r", False, "elab").replace('"detail": ""', '"detail": "failed to prove termination"')
+    pr, sent, state = run(wins_bare)
+    admit = next((c for c in sent if "name:lss_admitted_0 " in c), "")
+    proof = next((x for x in sent if "name:_aeneas_r " in x and "termination_by" not in x), "")
+    check("a proof with no termination_by is admitted in the form it was proved in, binders before the colon",
+          pr.proved and "theorem lss_admitted_0 (iter : core.ops.range.Range Std.Usize)" in admit
+          and "termination_by" not in admit and state["admitted"], admit[:300])
+    check("a recursive theorem's admission gets the time its proof had",
+          lean._aeneas_budget(state["admitted"][0][2] if state["admitted"] else "")[1] == 120 and "intros" in proof)
+
+    class NotRec(Rec):
+        def def_text(self, n):
+            return "def C.f (x : Std.U32) := ok x"
+    pr, sent, _ = run(wins, NotRec())
+    check("a function that is not a recursive partial_fixpoint one is not tried this way", not pr.proved and not sent)
+
+    # synth: the measures read off the binders first; one LLM request only when they fail
+    class _Checker:
+        def __init__(self, prove_with):
+            self.calls, self.prove_with = [], prove_with
+
+        def try_rec_loop(self, stmt, func, project_dir, measures=(), guess=True, candidate_id=None):
+            self.calls.append((tuple(measures), guess))
+            proved = self.prove_with in ("guess" if guess else "", *measures)
+            why = "error: unsolved goals" if self.prove_with == "body fails" else "failed to prove termination"
+            return lean.ProofResult(proved=proved, method="aeneas:r", error="" if proved else
+                                    (lean.REC_MEASURE_FAILED if self.prove_with != "body fails" else "") + why)
+
+    class _LLM:
+        def __init__(self):
+            self.asked = 0
+
+        def _ask(self, prompt):
+            self.asked += 1
+            return '{"measure": "n.val"}'
+    spec = {"name": "s", "stmt": stmt}
+    for prove_with, want_calls, want_asked, title in (
+            ("guess", [((), True)], 0, "a measure read off the binders needs no LLM request"),
+            ("n.val", [((), True), (("n.val",), False)], 1,
+             "when those fail their termination proof, one LLM request for a measure, tried alone"),
+            ("body fails", [((), True)], 0, "when the body fails, no LLM request: no measure would help")):
+        chk, llm = _Checker(prove_with), _LLM()
+        with Patch((callgraph, "for_project", lambda p: Rec())):
+            pr = synth._loop_proof(spec, "f", "/crate", llm, chk)
+        check(title, (pr is None) == (prove_with == "body fails") and (pr is None or pr.proved)
+              and chk.calls == want_calls and llm.asked == want_asked, f"{chk.calls} {llm.asked}")
+    pr, _, _ = run(lambda code: _verdict_line("_aeneas_r", False, "elab").replace('"detail": ""',
+                                                                                 '"detail": "failed to prove termination"'))
+    pr_body, _, _ = run(lambda code: _verdict_line("_aeneas_r", False, "elab"))
+    check("the loop route says when only the termination proof failed",
+          pr.error.startswith(lean.REC_MEASURE_FAILED) and not pr_body.error.startswith(lean.REC_MEASURE_FAILED),
+          f"{pr.error[:80]} | {pr_body.error[:80]}")
 
 def run_static_budgets():
     print("=== static: one time budget per split ===")
@@ -547,6 +828,42 @@ def run_static_context():
         text = checker.unit_context("/crate", "m.even")
         check("a recursive unit gets the rest of its recursion group", "def m.odd " in text and "def m.even " in text, text)
 
+    # the library types a unit's code names, as Lean prints them; a loop written as a recursive function said so
+    import lean_server
+
+    class _LoopCtx(_CtxGraph):
+        def def_text(self, n):
+            if n == "C.m.loop":
+                return ("def m.loop (iter : core.ops.range.Range Std.Usize) (c : core.marker.CopyU8) : Result Unit := do\n"
+                        "  m.loop iter c\npartial_fixpoint")
+            return super().def_text(n)
+
+        def recursive(self, n):
+            return n == "C.m.loop" or super().recursive(n)
+
+    class _Prints:
+        asked = []
+
+        def check(self, code, timeout=None, env=None, prelude=""):
+            self.asked.append(code)
+            text = ("structure Aeneas.Std.core.ops.range.Range (Idx : Type u) : Type u\nfields:\n  start : Idx\n  «end» : Idx"
+                    if "Range" in code else "@[reducible] def Aeneas.Std.core.marker.CopyU8 : core.marker.Copy U8 := ...")
+            return lean_server.CheckResult(stdout="", stderr="", rc=0, via="repl", new_env=3,
+                                           messages=[{"severity": "info", "text": text}])
+    prints = _Prints()
+    checker = lean.LeanChecker()
+    checker._aeneas_env["/crate"] = {"ok": True, "env": 3, "admitted": [], "helpers": {}}
+    with Patch((callgraph, "for_project", lambda p: _LoopCtx()), (lean_server, "get_server", lambda *a, **k: prints)):
+        text = checker.unit_context("/crate", "m.loop")
+        checker.unit_context("/crate", "m.loop")
+    check("a library type the code names comes along as Lean prints it, a library instance does not",
+          "-- library type core.ops.range.Range:\nstructure Aeneas.Std.core.ops.range.Range" in text and "«end» : Idx" in text
+          and "library type core.marker.CopyU8" not in text, text[:600])
+    check("each library type is asked of Lean once per crate", len(prints.asked) == 2, str(prints.asked))
+    check("a loop Aeneas wrote as a recursive function is said to want its invariant as its spec",
+          "is a loop (or recursion) Aeneas wrote as a recursive function" in text
+          and "`iter.start.val ≤ N`" in text, text[-500:])
+
     llm = object.__new__(synth.LLMClient)
     sent = []
     setattr(llm, "_ask", lambda prompt: sent.append(prompt) or "```lean\ntheorem t : ∀ x, f x ⦃ r => r = x ⦄ := sorry\n```")
@@ -565,6 +882,9 @@ def run_static_context():
     check("a round's focus is added to the spec prompt, which keeps its rules",
           bool(sent) and "THIS ROUND: simple ones" in sent[0] and "SPEC FORM" in sent[0], (sent or [""])[0][-300:])
     llm.generate_specs("import Aeneas\nimport C.Code.Funs\n", [], func_name="f", func_source="def f (x : Std.U32) : Result Std.U32 := ok x")
+    check("the Rust prompt asks for a theorem about every input, and says which constants are numbers and Range's fields",
+          bool(sent) and "at least one theorem that gives the result for every input" in sent[0]
+          and "defined as a Result (def SIZE" in sent[0] and "iter.end, not iter.end_" in sent[0], (sent or [""])[0][-2000:])
     check("the Rust prompt shows a helper definition and says it calls no crate function",
           bool(sent) and "def toList {T : Type}" in sent[0] and "never a crate\n  function" in sent[0]
           and "(toList l)[i.val]?" in sent[0], (sent or [""])[0][-1500:])
@@ -709,11 +1029,68 @@ def run_full_context(rust_dir, benches, checker):
     check("the context is under a fifth of Types.lean + Funs.lean", len(text) * 5 < whole, f"{len(text)} vs {whole}")
 
 
+SYMCRYPT = os.path.expanduser("~/lss_symcrypt")
+LANE4_LOOP = ("∀ (iter : core.ops.range.Range Std.Usize) (self : sha3.keccak4x.Lane4) (other : sha3.keccak4x.Lane4) "
+              "(r : Array Std.U64 4#usize), iter.end.val = 4 → iter.start.val ≤ 4 → sha3.keccak4x.Lane4.{f}_loop iter self "
+              "other r ⦃ r' => ∀ (j : Nat), j < 4 → r'[j]! = (if j < iter.start.val then r[j]! else {op}) ⦄")
+
+
+def run_full_symcrypt(checker):
+    """SymCrypt's committed Aeneas code (~/lss_symcrypt), callees first as a crate's run
+    goes: the statements a pilot run left unproved, each by the attempt that closes it."""
+    print("=== full: SymCrypt's code, callees first ===")
+    if not os.path.isdir(SYMCRYPT):
+        check(f"{SYMCRYPT} exists", False, "not a directory")
+        return
+    steps = [  # (title, function, statement, attempt label it must close by, or None for any)
+        ("a general spec closes with the constants unfolded, branches split and values compared",
+         "mlkem.ntt.mod_reduce",
+         "∀ (a : Std.U32), a.val < 2 * 3329 → mlkem.ntt.mod_reduce a ⦃ r => r.val = a.val % 3329 ⦄", None),
+        ("a caller's general spec steps through its callee's", "mlkem.ntt.mod_add",
+         "∀ (a : Std.U32) (b : Std.U32), a.val < 3329 → b.val < 3329 → "
+         "mlkem.ntt.mod_add a b ⦃ r => r.val = (a.val + b.val) % 3329 ⦄", None),
+        ("a point spec Lean's recursion limit stops unfolding closes from the function's own general spec",
+         "mlkem.ntt.mod_reduce", "∀ (a : Std.U32), a = 0#u32 → mlkem.ntt.mod_reduce a ⦃ r => r = 0#u32 ⦄", "aeneas:o"),
+        ("a caller's point spec closes through its callee's proved spec", "mlkem.ntt.mod_add",
+         "∀ (a : Std.U32) (b : Std.U32), a = 0#u32 → b < 3329#u32 → mlkem.ntt.mod_add a b ⦃ r => r = b ⦄", None),
+        ("a spec about a crate constant that is a structure closes with it unfolded",
+         "mlkem.key.get_internal_params_from_params",
+         "∀ (params : mlkem.key.Params), params = mlkem.key.Params.MlKem512 → "
+         "mlkem.key.get_internal_params_from_params params ⦃ r => r.params = mlkem.key.Params.MlKem512 ⦄", None),
+        ("a spec past a match on an enum argument closes with its callees opened, one whose only spec does not "
+         "apply too, and the enums split",
+         "mlkem.sizeof_key_format_from_params",
+         "∀ (params : mlkem.key.Params) (format : mlkem.key.Format), format = mlkem.key.Format.PrivateSeed → "
+         "mlkem.sizeof_key_format_from_params params format ⦃ r => r = 64#usize ⦄", "aeneas:v"),
+        ("a function that unwraps a Result is proved, on the axiom Rust's formatter type is",
+         "mlkem.ntt.load_u16_le",
+         "∀ (pb_src : Slice Std.U8) (h : 2 ≤ pb_src.length), ∀ (lss_a0 : _), lss_a0 = (0#usize) → "
+         "mlkem.ntt.load_u16_le pb_src lss_a0 ⦃ r => True ⦄", None),
+    ]
+    for title, fn, stmt, label in steps:
+        pr = checker.try_aeneas(stmt, fn, SYMCRYPT)
+        check(title, pr.proved and (label is None or pr.method == label), f"{pr.method} {pr.error[:400]}")
+        if label == "aeneas:o":
+            check("a point spec proved from the function's own spec is admitted for its callers",
+                  any(s == stmt for _, s, _, _ in checker._aeneas_env_for(SYMCRYPT)["admitted"]))
+    check("the formatter axiom is listed with the proof", any(a.endswith("core.fmt.Formatter") for a in pr.axioms or []),
+          str(pr.axioms))
+    for f, op in (("andnot", "(~~~ self[j]!) &&& other[j]!"), ("xor", "self[j]! ^^^ other[j]!")):
+        pr = checker.try_rec_loop(LANE4_LOOP.format(f=f, op=op), f"sha3.keccak4x.Lane4.{f}_loop", SYMCRYPT)
+        check(f"a loop Aeneas wrote as a recursive function ({f}_loop) is proved as a recursive theorem, "
+              "its measure read off its Range", pr.proved and pr.method == "aeneas:r", pr.error[:400])
+    pr = checker.try_aeneas("∀ (self : sha3.keccak4x.Lane4), ∀ (lss_a0 : _), lss_a0 = self → "
+                            "sha3.keccak4x.Lane4.xor self lss_a0 ⦃ r => ∀ (i : Fin 4), r[i.val]! = 0#u64 ⦄",
+                            "sha3.keccak4x.Lane4.xor", SYMCRYPT)
+    check("the loop's caller steps through the loop's proved spec", pr.proved, pr.error[:400])
+
+
 if static:
     run_static_routing()
     run_static_hammer_closer()
     run_static_attempts()
     run_static_loop()
+    run_static_rec_loop()
     run_static_budgets()
     run_static_context()
     run_static_report()
@@ -727,6 +1104,7 @@ else:
         run_full_routing(rust_dir, benches, checker)
         run_full_hammer_closer(rust_dir, checker)
         run_full_context(rust_dir, benches, checker)
+        run_full_symcrypt(checker)
     lean_server.shutdown_all()
 
 print()
