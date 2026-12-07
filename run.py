@@ -29,17 +29,29 @@ _run_id = 0
 _log_path = ""
 
 
+def _claim_run_id(runs_dir):
+    """(id, open fd of run_<id>.txt): one past the highest id in use, so deleting old
+    runs never reuses an id. the file is created only if absent (O_EXCL), so two runs
+    started at once (the harness runs crates in parallel) never share an id: the
+    second moves to the next."""
+    os.makedirs(runs_dir, exist_ok=True)
+    ids = [int(m.group(1)) for f in os.listdir(runs_dir) if (m := re.match(r"run_(\d+)\.", f))]
+    n = max(ids, default=0) + 1
+    while True:
+        try:
+            return n, os.open(os.path.join(runs_dir, f"run_{n}.txt"), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            n += 1
+
+
 def _start_log():
     """tee every print of this run into .lss/runs/run_<id>.txt. called by main, so
     importing run has no side effects."""
     global _run_id, _log_path
-    os.makedirs(".lss/runs", exist_ok=True)
-    # one past the highest id in use, so deleting old runs never reuses an id
-    ids = [int(m.group(1)) for f in os.listdir(".lss/runs") if (m := re.match(r"run_(\d+)\.", f))]
-    _run_id = max(ids, default=0) + 1
+    _run_id, fd = _claim_run_id(".lss/runs")
     _log_path = f".lss/runs/run_{_run_id}.txt"
     # open for the whole run, every print appending to it; closed at exit
-    log_file = open(_log_path, "w", encoding="utf-8")  # noqa: SIM115
+    log_file = open(fd, "w", encoding="utf-8")  # noqa: SIM115
     atexit.register(log_file.close)
     orig = builtins.print
 

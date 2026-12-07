@@ -444,7 +444,7 @@ def run_static_bench():
                   and by_crate.get("/s/a", []) == want_a
                   and by_crate.get("/s/b", []) == [b for c, b in sorted(dev_keys) if c == "B"]
                   and env.get("LSS_BENCH_TAG") == "base"
-                  and env.get("LSS_CACHE_PATH") == os.path.join(".lss", "bench", "base", "cache.json")
+                  and env.get("LSS_CACHE_PATH") == os.path.join(".lss", "bench", "base", "cache-A.json")
                   and json.loads(env.get("LSS_OVERRIDES", "{}")) == {"proof": {"rust_hammer": True, "split_seconds": 60}},
                   f"{calls} {dev_keys}")
             check("a callee run only for its caller is listed apart and not counted",
@@ -608,15 +608,17 @@ class Patch:
 
 
 def run_static_full_run():
-    """the full runs: the set all, crates outside the split."""
+    """the full runs: the set all, crates outside the split, crates in parallel."""
     import contextlib
     import io
     import json
     import subprocess
     import tempfile
+    import threading
     import callgraph
     import loader
     import lss_config
+    import run
     from tools import bench
 
     print("[full runs]")
@@ -626,9 +628,17 @@ def run_static_full_run():
     benches = {p: [{"name": "rust_" + n.split(".")[1], "lean_name": n} for n in g.defs] for p, g in graphs.items()}
     cfg = lambda: {"suite": ["/s/a", "/s/b"], "dev_size": 2, "seed": 0}  # noqa: E731
     calls = []
+    lock = threading.Lock()
+    both = threading.Barrier(2, timeout=10)  # broken unless two crates run at the same time
 
     def fake_run(argv, stdout=None, stderr=None, env=None):
-        calls.append((argv, env))
+        with lock:
+            calls.append((argv, env))
+        if parallel:
+            try:
+                both.wait()
+            except threading.BrokenBarrierError:  # the other crate never came: reported below
+                pass
         return subprocess.CompletedProcess(argv, 0)
 
     def ran():  # crate -> its functions, in any order (a crate's run.py sorts them callees first)
@@ -652,6 +662,7 @@ def run_static_full_run():
 
     old_cwd = os.getcwd()
     os.chdir(tempfile.mkdtemp())
+    parallel = False
     try:
         with Patch((callgraph, "for_project", lambda p: graphs[p]), (loader, "load_rust_project", lambda p: benches[p]),
                    (loader, "load_manifest", lambda p: {}), (loader, "detect_crate", lambda p, m: graphs[p].crate),
@@ -666,14 +677,20 @@ def run_static_full_run():
             why = refused(lambda: bench.run("all", "a1", {}, checker=_Builds()))
             check("the set all holds the test set, so it runs only with --final", "--final" in why and not calls, why)
 
+            parallel = True
             with contextlib.redirect_stdout(io.StringIO()):
-                bench.run("all", "a1", {}, final=True, checker=_Builds())
+                bench.run("all", "a1", {}, final=True, checker=_Builds(), jobs=2)
+            parallel = False
             with open(".lss/bench/a1/meta.json", encoding="utf-8") as f:
                 meta = json.load(f)
             want = {f"{u['bench']}@{u['crate']}": n for n in ("dev", "held_back", "test") for u in split[n]}
             check("all is every function of the split, each with the set it comes from",
                   meta["sets"] == want and sorted(meta["units"]) == sorted(want)
                   and ran() == {"/s/a": ["rust_f", "rust_g"], "/s/b": ["rust_h", "rust_k"]}, f"{meta['sets']} {ran()}")
+            caches = {e["LSS_CACHE_PATH"] for _, e in calls}
+            check("with --jobs 2 two crates run at the same time, each with its own proof cache",
+                  not both.broken and len(calls) == 2 and len(caches) == 2
+                  and os.path.join(".lss", "bench", "a1", "cache-B.json") in caches, str(caches))
 
             # the run's events: rust_f of A in one process
             os.makedirs(".lss/runs", exist_ok=True)
@@ -702,6 +719,14 @@ def run_static_full_run():
                   and "loop" not in meta["kinds"]["rust_q@C"], f"{meta} {ran()}")
     finally:
         os.chdir(old_cwd)
+
+    tmp = tempfile.mkdtemp()
+    open(os.path.join(tmp, "run_3.txt"), "w").close()
+    open(os.path.join(tmp, "run_4.txt"), "w").close()  # made by another run after this one listed the folder
+    with Patch((os, "listdir", lambda d: ["run_3.txt"])):
+        n, fd = run._claim_run_id(tmp)
+    os.close(fd)
+    check("two runs started at once never share a run id: the file is claimed only if absent", n == 5, str(n))
 
 
 if static:

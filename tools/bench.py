@@ -2,8 +2,8 @@
 
   python tools/bench.py select [--size 10] [--seed 0]   writes bench/split.json
   python tools/bench.py run dev --tag baseline [--set proof.rust_hammer=true]
-  python tools/bench.py run all --tag full1 --final
-  python tools/bench.py run all --tag sym1 --suite CRATE_DIR...
+  python tools/bench.py run all --tag full1 --final [--jobs 2]
+  python tools/bench.py run all --tag sym1 --suite CRATE_DIR... [--jobs 2]
   python tools/bench.py report baseline
   python tools/bench.py compare baseline hammer
 
@@ -24,6 +24,7 @@ import random
 import subprocess
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -225,7 +226,7 @@ def _set_units(set_name, suite=None):
     return [{**u, "set": n} for n in names for u in split[n]]
 
 
-def run(set_name, tag, overrides, final=False, checker=None, suite=None):
+def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1):
     if set_name in ("test", "all") and not final and not suite:
         sys.exit(f"the {set_name} set holds the test set, which runs once, for the final numbers: pass --final")
     out_dir = os.path.join(".lss", "bench", tag)
@@ -247,18 +248,20 @@ def run(set_name, tag, overrides, final=False, checker=None, suite=None):
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=1)
 
-    # a fresh proof cache per tag, so a second config never reuses the first's proofs
-    env = {**os.environ, "LSS_BENCH_TAG": tag, "LSS_OVERRIDES": json.dumps(overrides),
-           "LSS_CACHE_PATH": os.path.join(out_dir, "cache.json")}
-    for crate, benches in runs.items():
+    def one(crate):
         # one process per crate, its functions callees first (run.py sorts them): a
-        # caller's proof steps through the specs its callees proved in that process
+        # caller's proof steps through the specs its callees proved in that process.
+        # its own proof cache and log, so processes of two crates never write one file
+        env = {**os.environ, "LSS_BENCH_TAG": tag, "LSS_OVERRIDES": json.dumps(overrides),
+               "LSS_CACHE_PATH": os.path.join(out_dir, f"cache-{crate}.json")}
         log = os.path.join(out_dir, f"{crate}.log")
-        print(f"{crate}: {len(benches)} functions (log {log})", flush=True)
+        print(f"{crate}: {len(runs[crate])} functions (log {log})", flush=True)
         with open(log, "w", encoding="utf-8") as f:
             r = subprocess.run([sys.executable, "run.py", "--rust-project", paths[crate],
-                                "--bench", *benches, "--force-full"], stdout=f, stderr=subprocess.STDOUT, env=env)
-        print(f"  exit {r.returncode}", flush=True)
+                                "--bench", *runs[crate], "--force-full"], stdout=f, stderr=subprocess.STDOUT, env=env)
+        print(f"{crate}: exit {r.returncode}", flush=True)
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        list(pool.map(one, runs))
 
 
 def _with_callees(units, paths):
@@ -418,6 +421,7 @@ def main(argv=None):
     r.add_argument("--set", dest="overrides", action="append", metavar="TABLE.KEY=VALUE")
     r.add_argument("--final", action="store_true")
     r.add_argument("--suite", nargs="+", metavar="CRATE", help="run crates outside the split (set all)")
+    r.add_argument("--jobs", type=int, default=1, help="crates run at once, each in its own process")
     rp = sub.add_parser("report")
     rp.add_argument("tag")
     c = sub.add_parser("compare")
@@ -434,7 +438,7 @@ def main(argv=None):
         if args.suite and args.set != "all":
             sys.exit("--suite runs every function of the crates it names: use the set all")
         run(args.set, args.tag, _overrides(args.overrides), final=args.final,
-            suite=[os.path.expanduser(p) for p in args.suite or []])
+            suite=[os.path.expanduser(p) for p in args.suite or []], jobs=args.jobs)
     elif args.cmd == "report":
         report(args.tag)
     else:
