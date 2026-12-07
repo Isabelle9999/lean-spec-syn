@@ -1029,6 +1029,40 @@ def run_full_context(rust_dir, benches, checker):
     check("the context is under a fifth of Types.lean + Funs.lean", len(text) * 5 < whole, f"{len(text)} vs {whole}")
 
 
+def run_full_journal(rust_dir):
+    """a resumed run, on FeatureSuite: a spec proved in one process is in the crate env
+    a later process builds, checked by the kernel again."""
+    print("=== full: the crate env's journal on FeatureSuite ===")
+    import contextlib
+    import io
+    import tempfile
+    import lean
+    import lean_server
+    import lss_config
+
+    journal = os.path.join(tempfile.mkdtemp(), "journal-FeatureSuite.jsonl")
+    aeneas = lss_config.project_dir("aeneas")
+    with Patch((os, "environ", {**os.environ, "LSS_JOURNAL": journal})):
+        first = lean.LeanChecker(project_dir=aeneas)
+        pr = first.try_aeneas(SWAP_HOARE, "records.swap", rust_dir)
+        with open(journal, encoding="utf-8") as f:
+            written = [json.loads(x) for x in f if x.strip()]
+        check("a proved spec is admitted and journalled",
+              pr.proved and [e.get("admit") for e in written if "admit" in e] == ["lss_admitted_0"], f"{pr} {written}")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            second = lean.LeanChecker(project_dir=aeneas)  # the resumed run's process
+            state = second._aeneas_env_for(rust_dir)
+        r = lean_server.get_server(aeneas).check("#check @lss_admitted_0", timeout=120, env=state["env"])
+        errs = lean._errors((r.stdout or "") + (r.stderr or ""))
+        check("a later process's crate env has the spec again, kernel-checked, under its name",
+              state["ok"] and [a[0] for a in state["admitted"]] == ["lss_admitted_0"] and r.rc == 0 and not errs
+              and "1 of 1 entries" in out.getvalue(), f"{out.getvalue()} {errs}")
+        text = second.unit_context(rust_dir, "records.order_pair")
+        check("a caller's context in the later process shows the replayed spec of its callee",
+              "records.swap p ⦃" in text, text[:600])
+
+
 SYMCRYPT = os.path.expanduser("~/lss_symcrypt")
 LANE4_LOOP = ("∀ (iter : core.ops.range.Range Std.Usize) (self : sha3.keccak4x.Lane4) (other : sha3.keccak4x.Lane4) "
               "(r : Array Std.U64 4#usize), iter.end.val = 4 → iter.start.val ≤ 4 → sha3.keccak4x.Lane4.{f}_loop iter self "
@@ -1085,7 +1119,85 @@ def run_full_symcrypt(checker):
     check("the loop's caller steps through the loop's proved spec", pr.proved, pr.error[:400])
 
 
+def run_static_journal():
+    """a crate env's changes are journalled, and a later process of the same run
+    replays them: a resumed run keeps the specs its callees proved before a crash."""
+    print("=== static: the crate env's journal ===")
+    import contextlib
+    import io
+    import re
+    import tempfile
+    import lean
+    import lean_server
+    import callgraph
+
+    journal = os.path.join(tempfile.mkdtemp(), "journal-Crate.jsonl")
+    ok_admit = [True]
+
+    def reply(code):
+        return "".join(_verdict_line(n, ok_admit[0]) for n in re.findall(r"name:(lss_admitted_\d+)", code))
+
+    def lines():
+        with open(journal, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    helper = "@[simp] def lss_hp_a (x : Nat) : Nat := x"
+    stmt = "∀ x, Crate.f x ⦃ r => r = x ⦄"
+    fake = FakeServer(reply)
+    with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: _Graph())), \
+            Patch((os, "environ", {**os.environ, "LSS_JOURNAL": journal})):
+        with contextlib.redirect_stdout(io.StringIO()):
+            first = lean.LeanChecker(project_dir="/aeneas")
+            state = first._aeneas_env_for("/crate")
+            first.ensure_helpers("/crate", helper)
+            first._aeneas_admit("/crate", state, "lss_admitted_4", stmt, "unfold Crate.f; step*", "Crate.f")
+        written = lines()
+        check("a helper defined and a spec admitted are journalled, in order, with their crate",
+              [("helper" in e, e["project"]) for e in written] == [(True, "/crate"), (False, "/crate")]
+              and written[1]["admit"] == "lss_admitted_4" and written[1]["stmt"] == stmt, str(written))
+        state["restarts"] = -1  # the Lean server restarted: the env is rebuilt from memory
+        with contextlib.redirect_stdout(io.StringIO()):
+            first._aeneas_env_for("/crate")
+        check("a rebuilt env's replay is not journalled again", len(lines()) == 2, str(lines()))
+
+        fake.sent.clear()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            second = lean.LeanChecker(project_dir="/aeneas")  # the resumed run's process
+            st2 = second._aeneas_env_for("/crate")
+        texts = [x["code"] for x in fake.sent]
+        h_at = next((i for i, t in enumerate(texts) if "lss_hp_a" in t), -1)
+        a_at = next((i for i, t in enumerate(texts) if "lss_register_step lss_admitted_4" in t), -1)
+        check("a later process replays the journal when it first builds the crate env: helper, then spec",
+              "lss_hp_a" in st2["helpers"] and [a[0] for a in st2["admitted"]] == ["lss_admitted_4"]
+              and 0 <= h_at < a_at and len(lines()) == 2 and "2 of 2 entries" in out.getvalue(),
+              f"{texts} {out.getvalue()}")
+        check("new specs are named past the replayed ones, so no name is used twice",
+              second._aeneas_admit_counter.get("/crate") == 5, str(second._aeneas_admit_counter))
+
+        with open(journal, "a", encoding="utf-8") as f:
+            f.write('{"project": "/crate", "admit": "lss_adm')  # the process was killed mid-write
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st_cut = lean.LeanChecker(project_dir="/aeneas")._aeneas_env_for("/crate")
+        with open(journal, encoding="utf-8") as f:
+            cut_ends = f.read().endswith("\n")
+        check("a journal line cut short by a kill is skipped, the entries before it are replayed, "
+              "and the next entry starts a line of its own",
+              [a[0] for a in st_cut["admitted"]] == ["lss_admitted_4"] and "a broken line is skipped" in out.getvalue()
+              and cut_ends, out.getvalue())
+
+        ok_admit[0] = False  # the kernel no longer accepts the proof
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            third = lean.LeanChecker(project_dir="/aeneas")
+            st3 = third._aeneas_env_for("/crate")
+        check("a replayed spec the kernel now rejects is reported and left out, never admitted unchecked",
+              not st3["admitted"] and "1 of 2 entries; failed: lss_admitted_4" in out.getvalue(), out.getvalue())
+
+
 if static:
+    run_static_journal()
     run_static_routing()
     run_static_hammer_closer()
     run_static_attempts()
@@ -1104,6 +1216,7 @@ else:
         run_full_routing(rust_dir, benches, checker)
         run_full_hammer_closer(rust_dir, checker)
         run_full_context(rust_dir, benches, checker)
+        run_full_journal(rust_dir)
         run_full_symcrypt(checker)
     lean_server.shutdown_all()
 

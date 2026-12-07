@@ -2,8 +2,8 @@
 
   python tools/bench.py select [--size 10] [--seed 0]   writes bench/split.json
   python tools/bench.py run dev --tag baseline [--set proof.rust_hammer=true]
-  python tools/bench.py run all --tag full1 --final [--jobs 2]
-  python tools/bench.py run all --tag sym1 --suite CRATE_DIR... [--jobs 2]
+  python tools/bench.py run all --tag full1 --final [--jobs 2] [--resume]
+  python tools/bench.py run all --tag sym1 --suite CRATE_DIR... [--jobs 2] [--resume]
   python tools/bench.py report baseline
   python tools/bench.py compare baseline hammer
 
@@ -227,13 +227,13 @@ def _set_units(set_name, suite=None):
     return [{**u, "set": n} for n in names for u in split[n]]
 
 
-def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1):
+def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1, resume=False):
     if set_name in ("test", "all") and not final and not suite:
         sys.exit(f"the {set_name} set holds the test set, which runs once, for the final numbers: pass --final")
     out_dir = os.path.join(".lss", "bench", tag)
     meta_path = os.path.join(out_dir, "meta.json")
-    if os.path.exists(meta_path):
-        sys.exit(f"tag {tag} was already run; use a new tag so two runs are never mixed")
+    if os.path.exists(meta_path) and not resume:
+        sys.exit(f"tag {tag} was already run; use a new tag so two runs are never mixed, or --resume to finish it")
     units = _set_units(set_name, suite)
     import loader
     paths = {loader.crate_layout(p, loader.load_manifest(p))[2]: os.path.abspath(p) for p in (suite or _suite())}
@@ -245,24 +245,54 @@ def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1)
             "callees": [b + "@" + c for c, bs in runs.items() for b in bs
                         if b not in {u["bench"] for u in units if u["crate"] == c}],
             "paths": paths, "overrides": overrides}
-    os.makedirs(out_dir, exist_ok=True)
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=1)
+    if os.path.exists(meta_path):  # --resume: the same run, finished where it stopped
+        with open(meta_path, encoding="utf-8") as f:
+            old = json.load(f)
+        if {k: old.get(k) for k in meta} != meta:
+            sys.exit(f"--resume: tag {tag} was run with another set, crates or overrides; use a new tag")
+        import run as _run
+        now = _run._pins()
+        before = [evs[0]["pins"] for _, evs in _tag_events(tag) if evs[0].get("pins") not in (None, now)]
+        if before:  # one tag, one code: a result must trace to the code that produced it
+            sys.exit(f"--resume: the code or a Lean project changed since tag {tag} began "
+                     f"(repo {before[0].get('repo')}, now {now['repo']}); use a new tag")
+        done = _finished(tag, paths)
+        runs = {c: [b for b in bs if f"{b}@{c}" not in done] for c, bs in runs.items()}
+        runs = {c: bs for c, bs in runs.items() if bs}
+        print(f"resume {tag}: {len(done)} functions finished, {sum(map(len, runs.values()))} to run", flush=True)
+    else:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=1)
 
     def one(crate):
         # one process per crate, its functions callees first (run.py sorts them): a
-        # caller's proof steps through the specs its callees proved in that process.
-        # its own proof cache and log, so processes of two crates never write one file
+        # caller's proof steps through the specs its callees proved in that process,
+        # and through those of an earlier process of this run, replayed from the
+        # crate's journal. its own proof cache, journal and log, so processes of two
+        # crates never write one file
         env = {**os.environ, "LSS_BENCH_TAG": tag, "LSS_OVERRIDES": json.dumps(overrides),
-               "LSS_CACHE_PATH": os.path.join(out_dir, f"cache-{crate}.json")}
+               "LSS_CACHE_PATH": os.path.join(out_dir, f"cache-{crate}.json"),
+               "LSS_JOURNAL": os.path.join(out_dir, f"journal-{crate}.jsonl")}
         log = os.path.join(out_dir, f"{crate}.log")
         print(f"{crate}: {len(runs[crate])} functions (log {log})", flush=True)
-        with open(log, "w", encoding="utf-8") as f:
+        with open(log, "a", encoding="utf-8") as f:
             r = subprocess.run([sys.executable, "run.py", "--rust-project", paths[crate],
                                 "--bench", *runs[crate], "--force-full"], stdout=f, stderr=subprocess.STDOUT, env=env)
         print(f"{crate}: exit {r.returncode}", flush=True)
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         list(pool.map(one, runs))
+
+
+def _finished(tag, paths, runs_dir=os.path.join(".lss", "runs")):
+    """bench@crate of every function of the tagged run with a result: a process that
+    stopped (a crash, a lost machine) left the rest without one."""
+    by_path = {p: c for c, p in paths.items()}
+    done = set()
+    for _, evs in _tag_events(tag, runs_dir):
+        crate = by_path.get(evs[0].get("project"))
+        done |= {f"{e.get('unit')}@{crate}" for e in evs if e.get("kind") == "unit_result"}
+    return done
 
 
 def _tag_events(tag, runs_dir=os.path.join(".lss", "runs")):
@@ -333,7 +363,7 @@ def results(tag, runs_dir=os.path.join(".lss", "runs")):
                 "lean_s": 0.0, "seconds": 0.0, "proved": 0, "generated": 0} for u in meta["units"]}
     callees = set(meta.get("callees", []))
     meta["pins"] = []
-    for _, evs in _tag_events(tag, runs_dir):  # one file per process, in run order
+    for _, evs in _tag_events(tag, runs_dir):  # a resumed run has several files, in run order
         if evs[0].get("pins") not in meta["pins"]:
             meta["pins"].append(evs[0].get("pins"))
         crate = next((c for c, p in meta["paths"].items() if p == evs[0].get("project")), None)
@@ -439,6 +469,7 @@ def main(argv=None):
     r.add_argument("--final", action="store_true")
     r.add_argument("--suite", nargs="+", metavar="CRATE", help="run crates outside the split (set all)")
     r.add_argument("--jobs", type=int, default=1, help="crates run at once, each in its own process")
+    r.add_argument("--resume", action="store_true", help="finish a run of this tag that stopped")
     rp = sub.add_parser("report")
     rp.add_argument("tag")
     c = sub.add_parser("compare")
@@ -455,7 +486,7 @@ def main(argv=None):
         if args.suite and args.set != "all":
             sys.exit("--suite runs every function of the crates it names: use the set all")
         run(args.set, args.tag, _overrides(args.overrides), final=args.final,
-            suite=[os.path.expanduser(p) for p in args.suite or []], jobs=args.jobs)
+            suite=[os.path.expanduser(p) for p in args.suite or []], jobs=args.jobs, resume=args.resume)
     elif args.cmd == "report":
         report(args.tag)
     else:

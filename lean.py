@@ -117,6 +117,42 @@ def get_lean_calls():
 # instead: the callee specs proved so far are there, and hammer too when
 # [proof] rust_hammer is on.
 _CRATE_ENVS = {}
+
+
+def _journal(entry):
+    """append one change of a crate env (a helper defined, a spec admitted) to the
+    file LSS_JOURNAL names, if any (the harness gives each crate of a run its own). a
+    later process of the same run (bench.py run --resume, after a crash) replays it
+    when it first builds the crate's env, so a caller still steps through the specs
+    its callees proved before the crash."""
+    path = os.environ.get("LSS_JOURNAL")
+    if path:
+        _journal_raw(path, json.dumps(entry) + "\n")
+
+
+def _journal_raw(path, text):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _journal_entries(project_dir):
+    """the journal's entries for this crate, in the order they happened."""
+    path = os.environ.get("LSS_JOURNAL")
+    if not path or not os.path.exists(path):
+        return []
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    for line in text.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:  # a line cut short when the process was killed mid-write
+            print(f"  journal: {path}: a broken line is skipped: {line[:80]!r}")
+    if text and not text.endswith("\n"):  # so this process's first entry starts a line of its own
+        _journal_raw(path, "\n")
+    return [r for r in rows if r.get("project") == project_dir]
+
+
 _CRATE_IMPORT = re.compile(r"^import\s+(\S+)\.Code\.\w+\s*$", re.MULTILINE)
 
 
@@ -758,22 +794,51 @@ class LeanChecker:
         server = _lean_server.get_server(aeneas_dir)
         state = self._aeneas_env.get(project_dir)
         if state is None:
-            return self._aeneas_build_env(project_dir)
+            state = self._aeneas_build_env(project_dir)
+            if state["ok"]:
+                self._replay_journal(project_dir, state)
+            return state
         if state["restarts"] != server.restarts():
             admitted, helpers = state["admitted"], state.get("helpers", {})
             state = self._aeneas_build_env(project_dir)
             if state["ok"]:
                 if helpers:
-                    self.ensure_helpers(project_dir, "\n\n".join(helpers.values()), state)
+                    self.ensure_helpers(project_dir, "\n\n".join(helpers.values()), state, record=False)
                 for name, stmt, tactic, unit in admitted:
-                    self._aeneas_admit(project_dir, state, name, stmt, tactic, unit)
+                    self._aeneas_admit(project_dir, state, name, stmt, tactic, unit, record=False)
         return state
 
-    def ensure_helpers(self, project_dir, text, state=None):
+    def _replay_journal(self, project_dir, state):
+        """a fresh env of a crate whose run an earlier process began: define its helpers
+        and admit its specs again, in the order they happened (callees first), and
+        name new specs past the replayed ones. each admit is checked again by the
+        kernel; one that fails now is reported, and its callers go without it."""
+        entries = _journal_entries(project_dir)
+        if not entries:
+            return
+        failed = []
+        for e in entries:
+            if "helper" in e:
+                ok, _ = self.ensure_helpers(project_dir, e["text"], state, record=False)
+                if not ok:
+                    failed.append(e["helper"])
+            else:
+                before = len(state["admitted"])
+                self._aeneas_admit(project_dir, state, e["admit"], e["stmt"], e["tactic"], e["unit"], record=False)
+                if len(state["admitted"]) == before:
+                    failed.append(e["admit"])
+        ns = [int(m.group(1)) for e in entries if (m := re.fullmatch(r"lss_admitted_(\d+)", e.get("admit", "")))]
+        self._aeneas_admit_counter[project_dir] = max([self._aeneas_admit_counter.get(project_dir, 0)]
+                                                      + [n + 1 for n in ns])
+        print(f"  journal replay: {project_dir}: {len(entries) - len(failed)} of {len(entries)} entries"
+              + (f"; failed: {', '.join(failed)}" if failed else ""))
+        events.emit("journal_replay", project=project_dir, entries=len(entries), failed=failed)
+
+    def ensure_helpers(self, project_dir, text, state=None, record=True):
         """define a Rust spec's helpers (synth.rust_helpers: `@[simp] def lss_hp_...`
         blocks, named by their text) in the crate's env, each once: a later spec with
-        the same helper finds it there, and a rebuilt env defines them again. returns
-        (ok, errors)."""
+        the same helper finds it there, and a rebuilt env defines them again (record
+        off: a replay is not journalled again). returns (ok, errors)."""
         state = state or self._aeneas_env_for(project_dir)
         if not state["ok"]:
             return False, [state["error"][:200]]
@@ -793,6 +858,9 @@ class LeanChecker:
             return False, errs or [((r.stderr or "") + (r.stdout or "")).strip()[:200]]
         state["env"] = r.new_env
         state["helpers"].update(new)
+        if record:
+            for name, body in new:
+                _journal({"project": project_dir, "helper": name, "text": body})
         return True, []
 
     def known_helpers(self, project_dir, text):
@@ -825,7 +893,7 @@ class LeanChecker:
             return "", ""
         return f"attribute [-step] {own}\n", f"\nattribute [step] {own}"
 
-    def _aeneas_admit(self, project_dir, state, name, stmt, tactic, unit):
+    def _aeneas_admit(self, project_dir, state, name, stmt, tactic, unit, record=True):
         """extend the crate's env once with the winning proof, @[step]-registered.
         only on success: a failing admit (lower cap, flaky tactic, ...) keeps the
         old env and is not recorded, so it can't leave a sorry-backed @[step] lemma.
@@ -850,6 +918,8 @@ class LeanChecker:
         if ok:
             state["env"] = r.new_env
             state["admitted"].append((name, stmt, tactic, unit))
+            if record:  # a replay (record off) is already in the journal
+                _journal({"project": project_dir, "admit": name, "stmt": stmt, "tactic": tactic, "unit": unit})
             for m in re.finditer(r"LSS_STEP (\{[^\n]*\})", combined):
                 try:
                     step = json.loads(m.group(1))

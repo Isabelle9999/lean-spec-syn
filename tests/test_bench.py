@@ -608,7 +608,7 @@ class Patch:
 
 
 def run_static_full_run():
-    """the full runs: the set all, crates outside the split, crates in parallel."""
+    """the full runs: the set all, crates outside the split, crates in parallel, resume."""
     import contextlib
     import io
     import json
@@ -687,20 +687,42 @@ def run_static_full_run():
             check("all is every function of the split, each with the set it comes from",
                   meta["sets"] == want and sorted(meta["units"]) == sorted(want)
                   and ran() == {"/s/a": ["rust_f", "rust_g"], "/s/b": ["rust_h", "rust_k"]}, f"{meta['sets']} {ran()}")
-            caches = {e["LSS_CACHE_PATH"] for _, e in calls}
-            check("with --jobs 2 two crates run at the same time, each with its own proof cache",
-                  not both.broken and len(calls) == 2 and len(caches) == 2
-                  and os.path.join(".lss", "bench", "a1", "cache-B.json") in caches, str(caches))
+            envs = {e["LSS_CACHE_PATH"]: e["LSS_JOURNAL"] for _, e in calls}
+            check("with --jobs 2 two crates run at the same time, each with its own proof cache and journal",
+                  not both.broken and len(calls) == 2 and len(envs) == 2 and len(set(envs.values())) == 2
+                  and os.path.join(".lss", "bench", "a1", "journal-B.jsonl") in envs.values(), str(envs))
 
             # the run's events: rust_f of A in one process
             os.makedirs(".lss/runs", exist_ok=True)
             now = run._pins()
             events_file(9, "a1", "/s/a", {"rust_f": "proved_total"}, now)
+            calls.clear()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bench.run("all", "a1", {}, final=True, checker=_Builds(), resume=True)
+            check("--resume runs only the functions with no result, the rest of every crate",
+                  ran() == {"/s/a": ["rust_g"], "/s/b": ["rust_h", "rust_k"]}
+                  and "1 functions finished, 3 to run" in out.getvalue(), f"{ran()} {out.getvalue()}")
+            calls.clear()
+            why = [refused(lambda: bench.run("all", "a1", {"proof": {"rust_hammer": True}}, final=True,
+                                             checker=_Builds(), resume=True)),
+                   refused(lambda: bench.run("all", "a1", {}, final=True, checker=_Builds()))]
+            events_file(10, "a1", "/s/b", {}, {**now, "repo": "0000000"})
+            why.append(refused(lambda: bench.run("all", "a1", {}, final=True, checker=_Builds(), resume=True)))
+            check("a resume with other overrides, a rerun without --resume and a resume on changed code are refused",
+                  not calls and "another set, crates or overrides" in why[0] and "--resume to finish it" in why[1]
+                  and "changed since tag a1 began" in why[2], str(why))
+            os.remove(".lss/runs/run_10.events.jsonl")
+
             events_file(10, "a1", "/s/a", {"rust_g": "proved_partial"}, now)
             events_file(11, "a1", "/s/b", {"rust_h": "proved_total", "rust_k": "unknown"}, now)
             check("a tag's events files are read in run order (run_9 before run_10)",
                   [os.path.basename(p) for p, _ in bench._tag_events("a1")]
                   == ["run_9.events.jsonl", "run_10.events.jsonl", "run_11.events.jsonl"])
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                bench.run("all", "a1", {}, final=True, checker=_Builds(), resume=True)
+            check("a resume of a finished run runs nothing", not calls, str(calls))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 bench.report("a1")
