@@ -607,12 +607,110 @@ class Patch:
             setattr(obj, name, value)
 
 
+def run_static_full_run():
+    """the full runs: the set all, crates outside the split."""
+    import contextlib
+    import io
+    import json
+    import subprocess
+    import tempfile
+    import callgraph
+    import loader
+    import lss_config
+    from tools import bench
+
+    print("[full runs]")
+    graphs = {"/s/a": _FakeGraph("A", {"A.f": (10, [], False), "A.g": (30, ["A.f"], False), "A.o": (5, [], True)}),
+              "/s/b": _FakeGraph("B", {"B.h": (12, [], False), "B.k": (14, [], False)}),
+              "/s/c": _FakeGraph("C", {"C.p": (8, [], False), "C.q": (20, ["C.p"], False), "C.z": (3, [], True)})}
+    benches = {p: [{"name": "rust_" + n.split(".")[1], "lean_name": n} for n in g.defs] for p, g in graphs.items()}
+    cfg = lambda: {"suite": ["/s/a", "/s/b"], "dev_size": 2, "seed": 0}  # noqa: E731
+    calls = []
+
+    def fake_run(argv, stdout=None, stderr=None, env=None):
+        calls.append((argv, env))
+        return subprocess.CompletedProcess(argv, 0)
+
+    def ran():  # crate -> its functions, in any order (a crate's run.py sorts them callees first)
+        return {a[a.index("--rust-project") + 1]: sorted(a[a.index("--bench") + 1:a.index("--force-full")])
+                for a, _ in calls}
+
+    def refused(step):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                step()
+        except SystemExit as e:
+            return str(e)
+        return ""
+
+    def events_file(n, tag, project, done, pins=None):
+        with open(f".lss/runs/run_{n}.events.jsonl", "w") as f:
+            f.write(json.dumps({"kind": "run_start", "tag": tag, "project": project, "pins": pins}) + "\n")
+            for u, st in done.items():
+                f.write(json.dumps({"kind": "unit_result", "unit": u, "status": st, "seconds": 1,
+                                    "proved": 1, "generated": 1}) + "\n")
+
+    old_cwd = os.getcwd()
+    os.chdir(tempfile.mkdtemp())
+    try:
+        with Patch((callgraph, "for_project", lambda p: graphs[p]), (loader, "load_rust_project", lambda p: benches[p]),
+                   (loader, "load_manifest", lambda p: {}), (loader, "detect_crate", lambda p, m: graphs[p].crate),
+                   (lss_config, "bench_cfg", cfg), (subprocess, "run", fake_run)):
+            # a split with a function in each set: rust_f is held back with dev's rust_g
+            u = lambda c, b: {"crate": c, "bench": b, "lean_name": f"{c}.{b[5:]}", "kinds": []}  # noqa: E731
+            split = {"suite": {"A": 2, "B": 2}, "dev": [u("A", "rust_g")], "held_back": [u("A", "rust_f")],
+                     "test": [u("B", "rust_h"), u("B", "rust_k")]}
+            os.makedirs("bench")
+            with open(bench.SPLIT, "w", encoding="utf-8") as f:
+                json.dump(split, f)
+            why = refused(lambda: bench.run("all", "a1", {}, checker=_Builds()))
+            check("the set all holds the test set, so it runs only with --final", "--final" in why and not calls, why)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                bench.run("all", "a1", {}, final=True, checker=_Builds())
+            with open(".lss/bench/a1/meta.json", encoding="utf-8") as f:
+                meta = json.load(f)
+            want = {f"{u['bench']}@{u['crate']}": n for n in ("dev", "held_back", "test") for u in split[n]}
+            check("all is every function of the split, each with the set it comes from",
+                  meta["sets"] == want and sorted(meta["units"]) == sorted(want)
+                  and ran() == {"/s/a": ["rust_f", "rust_g"], "/s/b": ["rust_h", "rust_k"]}, f"{meta['sets']} {ran()}")
+
+            # the run's events: rust_f of A in one process
+            os.makedirs(".lss/runs", exist_ok=True)
+            now = None
+            events_file(9, "a1", "/s/a", {"rust_f": "proved_total"}, now)
+            events_file(10, "a1", "/s/a", {"rust_g": "proved_partial"}, now)
+            events_file(11, "a1", "/s/b", {"rust_h": "proved_total", "rust_k": "unknown"}, now)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bench.report("a1")
+            sets = [ln.split(":")[0].strip() for ln in out.getvalue().splitlines() if ln.startswith("  set ")]
+            check("the report of all gives each set's yield apart",
+                  sets == ["set dev", "set held_back", "set test"], out.getvalue())
+
+            # crates outside the split: every function with a body, no --final needed
+            calls.clear()
+            why = refused(lambda: bench.run("all", "s0", {}, checker=_Builds(), suite=["/s/a"]))
+            check("--suite refuses a crate of the split, whose test functions would run without --final",
+                  "A is in the split" in why and not calls, why)
+            with contextlib.redirect_stdout(io.StringIO()):
+                bench.run("all", "s1", {}, checker=_Builds(), suite=["/s/c"])
+            with open(".lss/bench/s1/meta.json", encoding="utf-8") as f:
+                meta = json.load(f)
+            check("--suite runs every function of its crates that has a body, as the set suite",
+                  meta["sets"] == {"rust_p@C": "suite", "rust_q@C": "suite"} and ran() == {"/s/c": ["rust_p", "rust_q"]}
+                  and "loop" not in meta["kinds"]["rust_q@C"], f"{meta} {ran()}")
+    finally:
+        os.chdir(old_cwd)
+
+
 if static:
     run_static_metrics()
     run_static_results()
     run_static_cancel()
     run_static_callees()
     run_static_bench()
+    run_static_full_run()
 else:
     import lean_server
     run_full_select()

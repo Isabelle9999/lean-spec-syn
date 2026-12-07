@@ -2,6 +2,8 @@
 
   python tools/bench.py select [--size 10] [--seed 0]   writes bench/split.json
   python tools/bench.py run dev --tag baseline [--set proof.rust_hammer=true]
+  python tools/bench.py run all --tag full1 --final
+  python tools/bench.py run all --tag sym1 --suite CRATE_DIR...
   python tools/bench.py report baseline
   python tools/bench.py compare baseline hammer
 
@@ -9,7 +11,9 @@ the suite is lss.toml [bench] suite (Aeneas-translated crates). select uses only
 the code looks like, never a result: every kind of hard function and every crate gets
 a seat, then the hardest by the same features, at most one function per loop family or
 mutual-recursion group and per_crate per crate. the test set is every other function and is run only with
---final. a function with no result counts as unknown and stays in every denominator.
+--final. all is every function of the split (dev, held back and test: --final), or of
+the crates --suite names; its report gives each set's yield apart. a function with no
+result counts as unknown and stays in every denominator.
 """
 import argparse
 import glob
@@ -65,21 +69,27 @@ def _quartile(values):
     return v[(3 * len(v)) // 4] if v else 0
 
 
+def _kinds(units):
+    """sets each unit's kinds: its shapes, and deep (top quarter of the functions that
+    call any, by callees) and large (top quarter by lines) among these units."""
+    deep = _quartile([u["callees"] for u in units if u["callees"] > 0])
+    large = _quartile([u["lines"] for u in units])
+    for u in units:
+        u["kinds"] = [k for k in SHAPES if u[k]] + (["deep"] if 0 < deep <= u["callees"] else []) \
+            + (["large"] if u["lines"] >= large else [])
+    return units
+
+
 def pick(units, size, seed, per_crate=PER_CRATE):
     """units: dicts with crate, bench, lean_name, family and the features. returns the
     dev picks in order: the unit covering the most kinds and crates not yet covered,
     then the hardest, ties broken by a seeded draw."""
     if not units:
         return []
-    deep = _quartile([u["callees"] for u in units if u["callees"] > 0])
-    large = _quartile([u["lines"] for u in units])
     top_c, top_l = max(1, max(u["callees"] for u in units)), max(1, max(u["lines"] for u in units))
     rng = random.Random(seed)
-    pool = sorted(units, key=lambda u: (u["crate"], u["bench"]))
+    pool = sorted(_kinds(units), key=lambda u: (u["crate"], u["bench"]))
     for u in pool:
-        # deep: top quarter of the functions that call any; large: top quarter by lines
-        u["kinds"] = [k for k in SHAPES if u[k]] + (["deep"] if 0 < deep <= u["callees"] else []) \
-            + (["large"] if u["lines"] >= large else [])
         u["hardness"] = len(u["kinds"]) + u["callees"] / top_c + u["lines"] / top_l
         u["draw"] = rng.random()
     uncovered = {k for u in pool for k in u["kinds"]} | {"crate:" + u["crate"] for u in pool}
@@ -130,12 +140,12 @@ def _require_building(paths, checker=None):
                  + ", ".join(bad) + ". fix them, or take them out of [bench] suite in lss.toml")
 
 
-def select(size, seed, checker=None):
+def _units(paths):
+    """every function of the crates that has a body, with what its code looks like."""
     import callgraph
     import loader
-    _require_building(_suite(), checker)
     units = []
-    for path in _suite():
+    for path in paths:
         g = callgraph.for_project(path)
         benches = loader.load_rust_project(path)
         by_lean = {b["lean_name"]: b for b in benches}
@@ -144,6 +154,12 @@ def select(size, seed, checker=None):
                 continue
             units.append({"crate": g.crate, "bench": b["name"], "lean_name": b["lean_name"],
                           "family": f"{g.crate}:{_family(b, by_lean, g)}", **unit_features(b, g)})
+    return units
+
+
+def select(size, seed, checker=None):
+    _require_building(_suite(), checker)
+    units = _units(_suite())
     dev = pick(units, size, seed)
     keep = ("crate", "bench", "lean_name", "family", "kinds", "lines", "callees")
     names = {u["bench"] + "@" + u["crate"] for u in dev}
@@ -193,25 +209,44 @@ def _overrides(pairs):
     return dict(out)
 
 
-def run(set_name, tag, overrides, final=False, checker=None):
-    if set_name == "test" and not final:
-        sys.exit("the test set runs once, for the final numbers: pass --final")
-    out_dir = os.path.join(".lss", "bench", tag)
-    if os.path.exists(os.path.join(out_dir, "meta.json")):
-        sys.exit(f"tag {tag} was already run; use a new tag so two runs are never mixed")
+def _set_units(set_name, suite=None):
+    """the units of a set, each with the set it comes from: dev, test or held_back of
+    the split; all = the three; with suite (crates outside the split), every function
+    of those crates that has a body."""
     with open(SPLIT, encoding="utf-8") as f:
-        units = json.load(f)[set_name]
+        split = json.load(f)
+    if suite:
+        units = _units(suite)
+        mixed = sorted({u["crate"] for u in units} & set(split["suite"]))
+        if mixed:  # its test functions would run without --final
+            sys.exit(f"--suite: {', '.join(mixed)} is in the split; run it with the split's sets")
+        return [{**u, "set": "suite"} for u in _kinds(units)]
+    names = ("dev", "held_back", "test") if set_name == "all" else (set_name,)
+    return [{**u, "set": n} for n in names for u in split[n]]
+
+
+def run(set_name, tag, overrides, final=False, checker=None, suite=None):
+    if set_name in ("test", "all") and not final and not suite:
+        sys.exit(f"the {set_name} set holds the test set, which runs once, for the final numbers: pass --final")
+    out_dir = os.path.join(".lss", "bench", tag)
+    meta_path = os.path.join(out_dir, "meta.json")
+    if os.path.exists(meta_path):
+        sys.exit(f"tag {tag} was already run; use a new tag so two runs are never mixed")
+    units = _set_units(set_name, suite)
     import loader
-    paths = {loader.crate_layout(p, loader.load_manifest(p))[2]: os.path.abspath(p) for p in _suite()}
+    paths = {loader.crate_layout(p, loader.load_manifest(p))[2]: os.path.abspath(p) for p in (suite or _suite())}
     _require_building(sorted({paths[u["crate"]] for u in units}), checker)
     runs = _with_callees(units, paths)
+    meta = {"set": set_name, "units": [u["bench"] + "@" + u["crate"] for u in units],
+            "sets": {u["bench"] + "@" + u["crate"]: u["set"] for u in units},
+            "kinds": {u["bench"] + "@" + u["crate"]: u["kinds"] for u in units},
+            "callees": [b + "@" + c for c, bs in runs.items() for b in bs
+                        if b not in {u["bench"] for u in units if u["crate"] == c}],
+            "paths": paths, "overrides": overrides}
     os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
-        json.dump({"set": set_name, "units": [u["bench"] + "@" + u["crate"] for u in units],
-                   "kinds": {u["bench"] + "@" + u["crate"]: u["kinds"] for u in units},
-                   "callees": [b + "@" + c for c, bs in runs.items() for b in bs
-                               if b not in {u["bench"] for u in units if u["crate"] == c}],
-                   "paths": paths, "overrides": overrides}, f, indent=1)
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=1)
+
     # a fresh proof cache per tag, so a second config never reuses the first's proofs
     env = {**os.environ, "LSS_BENCH_TAG": tag, "LSS_OVERRIDES": json.dumps(overrides),
            "LSS_CACHE_PATH": os.path.join(out_dir, "cache.json")}
@@ -329,6 +364,14 @@ def report(tag):
     if meta.get("callees"):
         print(f"callees run first so callers can use their specs (not counted above): "
               f"{len(meta['callees'])} functions, ${meta.get('callee_usd', 0.0):.2f}")
+    by_set = defaultdict(list)
+    for u, st in meta.get("sets", {}).items():
+        by_set[st].append(rows[u]["status"])
+    if len(by_set) > 1:  # all: each set's yield apart, the test set's being the held-out number
+        for st in sorted(by_set):
+            kk, nn = yield_counts(by_set[st])
+            lo_s, hi_s = wilson(kk, nn)
+            print(f"  set {st}: {kk} of {nn} ({kk / nn if nn else 0:.0%}, 95% CI {lo_s:.0%}-{hi_s:.0%})")
     by_kind = defaultdict(list)
     for u, ks in meta.get("kinds", {}).items():
         for kd in ks:
@@ -370,10 +413,11 @@ def main(argv=None):
     s.add_argument("--size", type=int, default=None)
     s.add_argument("--seed", type=int, default=None)
     r = sub.add_parser("run")
-    r.add_argument("set", choices=["dev", "test"])
+    r.add_argument("set", choices=["dev", "test", "all"])
     r.add_argument("--tag", required=True)
     r.add_argument("--set", dest="overrides", action="append", metavar="TABLE.KEY=VALUE")
     r.add_argument("--final", action="store_true")
+    r.add_argument("--suite", nargs="+", metavar="CRATE", help="run crates outside the split (set all)")
     rp = sub.add_parser("report")
     rp.add_argument("tag")
     c = sub.add_parser("compare")
@@ -387,7 +431,10 @@ def main(argv=None):
         cfg = lss_config.bench_cfg()
         select(args.size or cfg["dev_size"], cfg["seed"] if args.seed is None else args.seed)
     elif args.cmd == "run":
-        run(args.set, args.tag, _overrides(args.overrides), final=args.final)
+        if args.suite and args.set != "all":
+            sys.exit("--suite runs every function of the crates it names: use the set all")
+        run(args.set, args.tag, _overrides(args.overrides), final=args.final,
+            suite=[os.path.expanduser(p) for p in args.suite or []])
     elif args.cmd == "report":
         report(args.tag)
     else:
