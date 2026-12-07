@@ -1,0 +1,10 @@
+# keeps the pinned actions current: one pull request a week per update, checked like
+# any other; a release is proposed only after a week, so a bad one can be withdrawn first
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

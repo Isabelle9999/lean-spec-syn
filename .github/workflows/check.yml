@@ -36,3 +36,16 @@ jobs:
         env:
           LSS_CI_PYTHON: ${{ steps.python.outputs.python-path }}
         run: bash scripts/check.sh static
+
+  # a pull request that adds a dependency with a known vulnerability fails (GitHub's
+  # dependency graph and advisory database; GitHub-only, so not in scripts/check.sh)
+  dependency-review:
+    name: dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
