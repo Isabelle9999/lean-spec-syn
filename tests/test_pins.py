@@ -131,6 +131,70 @@ finally:
 check("the API key comes from ANTHROPIC_API_KEY only: without it there is no key",
       "ANTHROPIC_API_KEY" in no_env and got == "test-key", f"{no_env!r} {got!r}")
 
+# (f)-(h) what a public repository of a proof checker must not hold
+tracked = subprocess.run(["git", "-C", repo, "ls-files", "-z"], capture_output=True, text=True)
+files = [f for f in tracked.stdout.split("\0") if f]
+check("the repository's tracked files are listed", tracked.returncode == 0 and bool(files), tracked.stderr[-200:])
+
+
+def lean_code(text):
+    """Lean source with comments (-- and nested /- -/) and string literals blanked."""
+    out, i, depth = [], 0, 0
+    while i < len(text):
+        two = text[i:i + 2]
+        if two == "/-":
+            depth, i = depth + 1, i + 2
+        elif two == "-/" and depth:
+            depth, i = depth - 1, i + 2
+        elif depth:
+            out.append("\n" if text[i] == "\n" else " ")
+            i += 1
+        elif two == "--":
+            j = text.find("\n", i)
+            i = len(text) if j < 0 else j
+        elif text[i] == '"':
+            j = i + 1
+            while j < len(text) and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append('""')
+            i = j + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+# (f) the trust layer (the Lean every proof is checked with) holds no escape hatch: a
+# sorry, a native-code decision, the kernel check turned off, or a new axiom
+HATCHES = [r"\bsorry\b", r"\badmit\b", r"\bnative_decide\b", r"\bdecide\s*\+native\b",
+           r"\bskipKernelTC\b`?\s*(true|:=\s*true)", r"^\s*(@\[[^\]]*\]\s*)?axiom\b"]
+hatches = []
+for f in files:
+    if f.startswith("lean/") and f.count("/") == 1 and f.endswith(".lean"):
+        code = lean_code(open(os.path.join(repo, f), encoding="utf-8").read())
+        hatches += [f"{f}: {h}" for h in HATCHES if re.search(h, code, re.MULTILINE)]
+check("the trust layer's Lean holds no sorry, admit, native decision, kernel check off or new axiom",
+      not hatches, "; ".join(hatches))
+
+# (g) no key in the repository, and no code that reads a key file
+key_file = "anthropic" + "_api"  # split, so this file does not name it
+key_text = re.compile("sk" + r"-ant-[A-Za-z0-9_-]{20,}")
+keys = []
+for f in files:
+    try:
+        text = open(os.path.join(repo, f), encoding="utf-8").read()
+    except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
+        continue
+    if key_file in text or key_text.search(text):
+        keys.append(f)
+check("no tracked file holds an API key or names a key file", not keys, ", ".join(keys))
+
+# (h) nothing private is tracked: the agent file, private notes, logs, run output
+PRIVATE = re.compile(r"(^|/)(CLAUDE\.md|\.env)$|^(private|\.lss|\.claude)/|\.log$")
+private = [f for f in files if PRIVATE.search(f)]
+check("no private file is tracked (CLAUDE.md, .env, private/, .lss/, .claude/, logs)",
+      not private, ", ".join(private))
+
 if not static:
     print("\n=== full checks ===")
     for name, build_dir in lss_config.all_projects().items():
