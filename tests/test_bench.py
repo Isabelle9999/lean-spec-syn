@@ -694,16 +694,20 @@ def run_static_full_run():
 
             # the run's events: rust_f of A in one process
             os.makedirs(".lss/runs", exist_ok=True)
-            now = None
+            now = run._pins()
             events_file(9, "a1", "/s/a", {"rust_f": "proved_total"}, now)
             events_file(10, "a1", "/s/a", {"rust_g": "proved_partial"}, now)
             events_file(11, "a1", "/s/b", {"rust_h": "proved_total", "rust_k": "unknown"}, now)
+            check("a tag's events files are read in run order (run_9 before run_10)",
+                  [os.path.basename(p) for p, _ in bench._tag_events("a1")]
+                  == ["run_9.events.jsonl", "run_10.events.jsonl", "run_11.events.jsonl"])
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 bench.report("a1")
             sets = [ln.split(":")[0].strip() for ln in out.getvalue().splitlines() if ln.startswith("  set ")]
-            check("the report of all gives each set's yield apart",
-                  sets == ["set dev", "set held_back", "set test"], out.getvalue())
+            check("the report of all gives each set's yield apart, and the code the run used",
+                  sets == ["set dev", "set held_back", "set test"]
+                  and f"code: {now['repo']}\n" in out.getvalue(), out.getvalue())
 
             # crates outside the split: every function with a body, no --final needed
             calls.clear()
@@ -727,6 +731,24 @@ def run_static_full_run():
         n, fd = run._claim_run_id(tmp)
     os.close(fd)
     check("two runs started at once never share a run id: the file is claimed only if absent", n == 5, str(n))
+    pins = run._pins()
+    check("the pins name the repo commit and each Lean project's toolchain",
+          len(pins["repo"].split(" ")[0]) == 40 and all("toolchain" in p for p in pins["projects"].values()), str(pins))
+
+    import events
+    import synth
+    os.chdir(tempfile.mkdtemp())
+    try:
+        events.configure(1, {})
+        proved = {"stmt": "f x ⦃ r => r = x ⦄", "proof": "unfold f; step*", "axioms": ["propext", "Quot.sound"]}
+        synth._verdict(proved, status="proved", method="aeneas:a")
+        synth._verdict({"stmt": "g x ⦃ r => r = x ⦄", "proof": "stale"}, status="unproved", method="")
+        evs = [e for e in _read_events(events.log_path()) if e["kind"] == "verdict"]
+    finally:
+        os.chdir(old_cwd)
+    check("a proved verdict records its proof and the axioms the kernel found; any other verdict neither",
+          evs[0].get("proof") == "unfold f; step*" and evs[0].get("axioms") == ["propext", "Quot.sound"]
+          and "proof" not in evs[1] and "axioms" not in evs[1], str(evs))
 
 
 if static:

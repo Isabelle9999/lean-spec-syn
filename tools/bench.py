@@ -21,6 +21,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 from collections import defaultdict
@@ -264,6 +265,21 @@ def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1)
         list(pool.map(one, runs))
 
 
+def _tag_events(tag, runs_dir=os.path.join(".lss", "runs")):
+    """(path, events) of each events file of the tagged run, in run order, run_start first."""
+    def number(path):
+        m = re.search(r"run_(\d+)\.events", path)
+        return (int(m.group(1)) if m else -1, path)
+    out = []
+    for path in sorted(glob.glob(os.path.join(runs_dir, "*.events.jsonl")), key=number):
+        with open(path, encoding="utf-8") as f:
+            evs = [json.loads(line) for line in f if line.strip()]
+        start = next((e for e in evs if e.get("kind") == "run_start"), None)
+        if start and start.get("tag") == tag:
+            out.append((path, [start] + [e for e in evs if e is not start]))
+    return out
+
+
 def _with_callees(units, paths):
     """{crate: bench names} to run: each crate's set functions, then every function
     they call, directly or not, that is a unit of its own (opaque ones have no body).
@@ -316,13 +332,11 @@ def results(tag, runs_dir=os.path.join(".lss", "runs")):
     rows = {u: {"status": "unknown", "reason": "no result", "usd": 0.0, "input": 0, "output": 0,
                 "lean_s": 0.0, "seconds": 0.0, "proved": 0, "generated": 0} for u in meta["units"]}
     callees = set(meta.get("callees", []))
-    for path in sorted(glob.glob(os.path.join(runs_dir, "*.events.jsonl"))):
-        with open(path, encoding="utf-8") as f:
-            evs = [json.loads(line) for line in f if line.strip()]
-        start = next((e for e in evs if e.get("kind") == "run_start"), None)
-        if not start or start.get("tag") != tag:
-            continue
-        crate = next((c for c, p in meta["paths"].items() if p == start.get("project")), None)
+    meta["pins"] = []
+    for _, evs in _tag_events(tag, runs_dir):  # one file per process, in run order
+        if evs[0].get("pins") not in meta["pins"]:
+            meta["pins"].append(evs[0].get("pins"))
+        crate = next((c for c, p in meta["paths"].items() if p == evs[0].get("project")), None)
         for e in evs:
             key = f"{e.get('unit')}@{crate}"
             if key in callees and e["kind"] == "llm":
@@ -347,6 +361,9 @@ def report(tag):
     from metrics import yield_counts
     meta, rows = results(tag)
     print(f"{tag}: set {meta['set']}, {len(rows)} functions, overrides {meta['overrides'] or 'none'}")
+    repos = sorted({(p or {}).get("repo", "not recorded") for p in meta["pins"]})
+    print(f"code: {', '.join(repos) or 'no run'}"
+          + ("  WARNING: the tag's processes ran different code or Lean projects" if len(meta["pins"]) > 1 else ""))
     print(f"{'function':<44} {'status':<15} {'proved':>7} {'$':>7} {'in':>8} {'out':>7} {'lean s':>7} {'wall s':>7}")
     for u, r in rows.items():
         why = f"  ({r['reason']})" if r["reason"] else ""

@@ -277,7 +277,10 @@ def _run_bench(bm, args, llm, checker, project_dir=None, func_source=None):
     return report
 
 
-def _write_pins_header():
+def _pins():
+    """what a result depends on besides the config: the repo commit (dirty if the tree
+    has changes), and each Lean project's toolchain and aeneas, mathlib, repl and
+    Hammer revisions. recorded in run_start, so a number can be traced to its code."""
     repo = os.path.dirname(os.path.abspath(__file__))
     try:
         import subprocess as _sp
@@ -285,23 +288,31 @@ def _write_pins_header():
                       cwd=repo).stdout.strip()
         dirty = _sp.run(["git", "status", "--porcelain"], capture_output=True, text=True,
                         cwd=repo).stdout.strip()
-        commit = sha + (" dirty" if dirty else "")
+        commit = sha + (" dirty" if dirty else "") if sha else "unknown"  # not a git checkout
     except Exception:
         commit = "unknown"
-    print(f"pins: repo={commit}")
+    projects = {}
     for name, pdir in _lss_config.all_projects().items():
-        tc = "missing"
         tc_path = os.path.join(pdir, "lean-toolchain")
+        p = projects[name] = {"toolchain": "missing"}
         if os.path.exists(tc_path):
-            tc = Path(tc_path).read_text(encoding="utf-8").strip()
-        print(f"  project={name} toolchain={tc}")
+            p["toolchain"] = Path(tc_path).read_text(encoding="utf-8").strip()
         mf_path = os.path.join(pdir, "lake-manifest.json")
         if os.path.exists(mf_path):
             with open(mf_path) as f:
                 mf = json.load(f)
-            for pkg in mf.get("packages", []):
-                if pkg["name"] in ("aeneas", "mathlib", "repl", "Hammer"):
-                    print(f"    {pkg['name']}={pkg.get('rev', '?')}")
+            p.update({pkg["name"]: pkg.get("rev", "?") for pkg in mf.get("packages", [])
+                      if pkg["name"] in ("aeneas", "mathlib", "repl", "Hammer")})
+    return {"repo": commit, "projects": projects}
+
+
+def _write_pins_header(pins):
+    print(f"pins: repo={pins['repo']}")
+    for name, p in pins["projects"].items():
+        print(f"  project={name} toolchain={p['toolchain']}")
+        for k, v in p.items():
+            if k != "toolchain":
+                print(f"    {k}={v}")
 
 
 def _lean_project(args):
@@ -335,13 +346,16 @@ def main():
     lean_project_dir = _lean_project(args)
     rust_project_dir = os.path.abspath(args.rust_project) if args.rust_project else lean_project_dir
 
-    _write_pins_header()
+    pins = _pins()
+    _write_pins_header(pins)
 
     # the config hash covers lss.toml with any bench overrides (LSS_OVERRIDES)
     _cfg_obj = {"toml": _lss_config.config(), "args": {k: v for k, v in vars(args).items() if isinstance(v, (str, int, float, bool, type(None)))}}
     events.configure(_run_id, _cfg_obj)
+    # the whole config and the pins, so a run's events alone say what produced them
     events.emit("run_start", tag=os.environ.get("LSS_BENCH_TAG", ""),
-                project=os.path.abspath(args.rust_project) if args.rust_project else "")
+                project=os.path.abspath(args.rust_project) if args.rust_project else "",
+                config=_cfg_obj, pins=pins)
 
     cache = Cache(os.environ.get("LSS_CACHE_PATH", ".lss/cache.json"))  # the harness gives each tag its own
     llm = LLMClient()
