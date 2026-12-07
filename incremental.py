@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 
 _HASHES_FILE = ".lss/hashes.json"
 _CACHE_DIR = ".lss/cache"
@@ -9,7 +10,7 @@ _CACHE_DIR = ".lss/cache"
 def lean_version():
     try:
         import lss_config
-        tc = open(os.path.join(lss_config.default_project_dir(), "lean-toolchain")).read().strip()
+        tc = Path(os.path.join(lss_config.default_project_dir(), "lean-toolchain")).read_text(encoding="utf-8").strip()
         return tc
     except Exception:
         return "unknown"

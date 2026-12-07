@@ -574,8 +574,9 @@ def run_static_helpers():
           sent.startswith('lss_define_helpers "def lss_hp_x_00000000 : Nat := 0\\n  set_option')
           and sent.count("\n") == 1 and sent.endswith('"\n') and "@[simp]" not in sent, sent)
     check("no helpers, no command", lean.helpers_command("") == "" and lean.helpers_command("  \n") == "")
-    pc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lean", "proof_check.lean"),
-              encoding="utf-8").read()
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lean", "proof_check.lean"),
+              encoding="utf-8") as f:
+        pc = f.read()
     body = pc[pc.index('elab "lss_define_helpers "'):]
     check("lss_define_helpers takes definitions only, with no modifier, named lss_hp_, kernel-checked and "
           "replayed through the kernel, on the standard axioms, then tagged simp",

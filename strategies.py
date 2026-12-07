@@ -1,5 +1,6 @@
 import os
 import re
+from pathlib import Path
 import callgraph
 from lean import LeanChecker, _errors, run_in_project, check_proof
 import events
@@ -466,7 +467,7 @@ def generate_failure_freedom(lean_code, func_name, llm, lean_checker,
                 if ".lake" in path.replace("\\", "/"):
                     continue
                 try:
-                    text = open(path, encoding="utf-8").read()
+                    text = Path(path).read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
                     continue
                 fn_def, _ = _find_def_in_text(text, func_name)

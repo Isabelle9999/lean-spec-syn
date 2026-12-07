@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import loader  # noqa: E402
@@ -932,7 +933,7 @@ def select_units(crate_path):
     manifest = loader.load_manifest(crate_path)
     folder, root, crate = loader.crate_layout(crate_path, manifest)
     types_path = os.path.join(folder, root, "Code", "Types.lean")
-    types_text = open(types_path, encoding="utf-8").read() if os.path.exists(types_path) else ""
+    types_text = Path(types_path).read_text(encoding="utf-8") if os.path.exists(types_path) else ""
     raw_types = parse_custom_types(types_text, crate)
     custom_types, type_skip_reasons = resolve_custom_types(raw_types, crate)
 
@@ -1019,7 +1020,7 @@ def _split_top_rust(s, sep=","):
 def parse_rust_param_modes(src_file, fn_name):
     """'val'/'ref'/'mutref' per parameter, and whether the return type is unit
     (no '-> ...' or an explicit '-> ()'), read from the real fn signature."""
-    text = open(src_file, encoding="utf-8").read()
+    text = Path(src_file).read_text(encoding="utf-8")
     m = re.search(r'\bfn\s+' + re.escape(fn_name) + r'\s*\(', text)
     if m is None:
         raise Unsupported(f"could not find rust fn {fn_name} in {src_file}")
@@ -1061,7 +1062,7 @@ def prepare_rust_copy(src_path):
             if not fn.endswith(".rs"):
                 continue
             path = os.path.join(dirpath, fn)
-            text = open(path, encoding="utf-8").read()
+            text = Path(path).read_text(encoding="utf-8")
             new_text = re.sub(r'^(pub (?:struct|enum)\s)', r'#[derive(Debug, Clone, PartialEq)]\n\1',
                                text, flags=re.MULTILINE)
             if new_text != text:

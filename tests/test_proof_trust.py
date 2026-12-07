@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
@@ -233,8 +234,8 @@ def run_static():
     check("only a checked text's errors go back into the log, defused, in the proof check, the helpers and the gate "
           "(whose candidate elaborates synchronously, so no message comes after the filter)",
           "lssOwnErrors log" in cmds and "lssOwnErrors log" in helpers
-          and "lssOwnErrors candLog" in open(gate._WF_GATE_PATH, encoding="utf-8").read()
-          and "`autoImplicit false).setBool `Elab.async false" in open(gate._WF_GATE_PATH, encoding="utf-8").read()
+          and "lssOwnErrors candLog" in Path(gate._WF_GATE_PATH).read_text(encoding="utf-8")
+          and "`autoImplicit false).setBool `Elab.async false" in Path(gate._WF_GATE_PATH).read_text(encoding="utf-8")
           and "before ++ log" not in cmds, "")
     got = lean.parse_proof_verdicts(_verdict_line("a", True) + _verdict_line("a", False, "elab"))
     check("the first verdict for a name is its own: a later line with the same name does not replace it",

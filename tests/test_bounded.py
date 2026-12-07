@@ -3,6 +3,7 @@ import random
 import re
 import os
 import sys
+from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
 
@@ -618,7 +619,7 @@ def run_static_check():
     check("such a length is read only for an array binder of the statement, not one inside another type",
           bounded.type_ir(["array", ["int", "Std.U32"], {"binder": "N"}], top=True) == ("array", ("int", "Std.U32"), None)
           and _raises(lambda: bounded.type_ir(["tuple", [["array", ["int", "Std.U32"], {"binder": "N"}]]], top=True)))
-    bl = open(bounded._BOUNDED_PATH, encoding="utf-8").read()
+    bl = Path(bounded._BOUNDED_PATH).read_text(encoding="utf-8")
     tir = bl[bl.index("partial def lssTypeIR"):bl.index("lssTypeIR crate stack ty'") + 30]
     check("the type reader names a const generic length's binder, never evaluates it, and reads a crate's type alias "
           "as what it stands for",
@@ -689,7 +690,7 @@ def run_static_check():
     got = [lb.ops("C.f", ["C.f", "C.g"]), lb.ops("C.f", ["C.f", "C.g"])]
     check("the operations a call reaches come from lss_eval_ops, past EVAL_DEFS, asked once per unit",
           got == [[op], [op]] and runs == ["lss_eval_ops C C.f C.g"], f"{got} {runs}")
-    bl = open(bounded._BOUNDED_PATH, encoding="utf-8").read()
+    bl = Path(bounded._BOUNDED_PATH).read_text(encoding="utf-8")
     body = bl[bl.index('elab "lss_eval_ops "'):]
     check("lss_eval_ops never names how a scalar is stored, a type, an instance, a matcher or loop",
           all(x in body for x in ['"val", "bv", "ofNatCore", "ofIntCore", "numBits"', "``Aeneas.Std.loop",

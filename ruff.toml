@@ -1,4 +1,6 @@
 line-length = 120
 
 [lint]
-select = ["E9", "F63", "F7", "F82"]
+# syntax errors, undefined names, and a file opened outside a `with` (SIM115): one
+# left open is closed only when the garbage collector gets to it, or never
+select = ["E9", "F63", "F7", "F82", "SIM115"]

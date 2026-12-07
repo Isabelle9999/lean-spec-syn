@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
@@ -37,7 +38,7 @@ for name, proj in projects.items():
     tc_file = os.path.join(repo, "lean", name, "lean-toolchain")
     if not os.path.exists(tc_file):
         continue
-    tc_ver = open(tc_file).read().strip().split(":")[-1]
+    tc_ver = Path(tc_file).read_text(encoding="utf-8").strip().split(":")[-1]
     lss_ver = proj.get("lean_version", "")
     check(f"{name} toolchain matches lean_version",
           tc_ver == lss_ver, f"toolchain={tc_ver!r} lss.toml={lss_ver!r}")
@@ -104,7 +105,7 @@ for root, dirs, files in os.walk(repo):
         if rel == _self:
             continue
         try:
-            text = open(path, encoding="utf-8").read()
+            text = Path(path).read_text(encoding="utf-8")
         except Exception:
             continue
         if ".elan/toolchains" in text or "lean.exe" in text:
@@ -171,7 +172,7 @@ HATCHES = [r"\bsorry\b", r"\badmit\b", r"\bnative_decide\b", r"\bdecide\s*\+nati
 hatches = []
 for f in files:
     if f.startswith("lean/") and f.count("/") == 1 and f.endswith(".lean"):
-        code = lean_code(open(os.path.join(repo, f), encoding="utf-8").read())
+        code = lean_code(Path(os.path.join(repo, f)).read_text(encoding="utf-8"))
         hatches += [f"{f}: {h}" for h in HATCHES if re.search(h, code, re.MULTILINE)]
 check("the trust layer's Lean holds no sorry, admit, native decision, kernel check off or new axiom",
       not hatches, "; ".join(hatches))
@@ -182,7 +183,7 @@ key_text = re.compile("sk" + r"-ant-[A-Za-z0-9_-]{20,}")
 keys = []
 for f in files:
     try:
-        text = open(os.path.join(repo, f), encoding="utf-8").read()
+        text = Path(os.path.join(repo, f)).read_text(encoding="utf-8")
     except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
         continue
     if key_file in text or key_text.search(text):
@@ -247,7 +248,7 @@ if not static:
         # toolchain: lake env lean --version reports expected version
         tc_file = os.path.join(pin_dir, "lean-toolchain")
         if os.path.exists(tc_file):
-            expected = open(tc_file).read().strip().split(":")[-1].lstrip("v")
+            expected = Path(tc_file).read_text(encoding="utf-8").strip().split(":")[-1].lstrip("v")
             try:
                 r = subprocess.run(
                     ["lake", "env", "lean", "--version"],
