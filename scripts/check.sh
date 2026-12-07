@@ -6,7 +6,8 @@
 #     tree, so an uncommitted or untracked file cannot make it pass;
 #   - lint, types, drift and the static tests run in fresh Python 3.12
 #     environments with requirements-ci.txt installed from scratch, every
-#     package pinned by version and hash, the static tests with no Lean in sight;
+#     package pinned by version and hash, the static tests with no Lean in sight
+#     and warnings as errors;
 #   - those packages are checked for known vulnerabilities (pip-audit), and the
 #     GitHub workflows for mistakes and security (actionlint, zizmor);
 #   - the Lean tests run with $LSS_PYTHON on this machine, followed by a
@@ -67,7 +68,8 @@ PY="$work/tests/bin/python"
 # and ~/rust_benchmarks, and PATH loses every elan entry.
 bare_home=$(mktemp -d)
 bare_path=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.elan' | paste -sd: -)
-bare() { HOME="$bare_home" PATH="$bare_path" "$PY" "$@"; }
+# warnings are errors: a deprecation or a bad escape fails here, before it breaks the code
+bare() { HOME="$bare_home" PATH="$bare_path" "$PY" -W error "$@"; }
 
 run "lint" "$TOOLS" -m ruff check .
 run "types" "$TOOLS" -m pyright
