@@ -112,6 +112,25 @@ for root, dirs, files in os.walk(repo):
 check("no .elan/toolchains or lean.exe in .py files",
       not bad, ", ".join(bad) if bad else "")
 
+# (e) the API key comes from ANTHROPIC_API_KEY only, never from a file
+import synth  # noqa: E402
+
+saved = os.environ.pop("ANTHROPIC_API_KEY", None)
+try:
+    try:
+        synth._key()
+        no_env = "returned a key"
+    except RuntimeError as e:
+        no_env = str(e)
+    os.environ["ANTHROPIC_API_KEY"] = " test-key \n"
+    got = synth._key()
+finally:
+    os.environ.pop("ANTHROPIC_API_KEY", None)
+    if saved is not None:
+        os.environ["ANTHROPIC_API_KEY"] = saved
+check("the API key comes from ANTHROPIC_API_KEY only: without it there is no key",
+      "ANTHROPIC_API_KEY" in no_env and got == "test-key", f"{no_env!r} {got!r}")
+
 if not static:
     print("\n=== full checks ===")
     for name, build_dir in lss_config.all_projects().items():
