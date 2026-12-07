@@ -92,4 +92,6 @@ bash scripts/check.sh          # the merge check: lint, types, static and Lean t
 
 It checks the commit, not the working tree: a clean clone of `HEAD`, with lint,
 types and the static tests in fresh Python 3.12 environments (`python3.12` on
-`PATH`, or `LSS_CI_PYTHON`) and the Lean tests with `LSS_PYTHON`.
+`PATH`, or `LSS_CI_PYTHON`) and the Lean tests with `LSS_PYTHON`. GitHub runs
+`bash scripts/check.sh static` on every pull request and push to `main`; the Lean
+tests need the Lean builds above and run locally.

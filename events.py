@@ -1,3 +1,4 @@
+import atexit
 import json
 import time
 import hashlib
@@ -13,7 +14,11 @@ def configure(run_id, config):
     config_hash = hashlib.sha256(cfg_json.encode()).hexdigest()[:12]
     import os
     os.makedirs(".lss/runs", exist_ok=True)
-    fh = open(f".lss/runs/run_{run_id}.events.jsonl", "a", encoding="utf-8", buffering=1)
+    if _state.get("fh"):  # configured again (a test): the old file is done
+        _state["fh"].close()
+    # open for the whole run, every emit appending a line; closed at exit
+    fh = open(f".lss/runs/run_{run_id}.events.jsonl", "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+    atexit.register(fh.close)
     _state.update({"run_id": run_id, "config_hash": config_hash, "fh": fh})
     _stats.update({"llm_calls": 0, "input_tokens": 0, "output_tokens": 0,
                    "cached_tokens": 0, "usd": 0.0, "lean_calls": 0, "lean_s": 0.0})

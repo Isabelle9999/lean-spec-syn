@@ -1,5 +1,6 @@
 import os
 import sys
+from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
 sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
@@ -147,7 +148,7 @@ def run_static():
         manifest = tc.loader.load_manifest(RUST_DIR)
         crate = tc.loader.detect_crate(RUST_DIR, manifest)
         types_path = os.path.join(RUST_DIR, crate, "Code", "Types.lean")
-        types_text = open(types_path, encoding="utf-8").read()
+        types_text = Path(types_path).read_text(encoding="utf-8")
         raw = tc.parse_custom_types(types_text, crate)
         custom_types, skip_reasons = tc.resolve_custom_types(raw, crate)
         check("records.Pair resolved", "records.Pair" in custom_types, str(skip_reasons))

@@ -24,7 +24,7 @@ def test_nested_context_merge():
         fname = f.name
     events._state["run_id"] = "t1"
     events._state["config_hash"] = "abc"
-    fh = open(fname, "a", encoding="utf-8", buffering=1)
+    fh = open(fname, "a", encoding="utf-8", buffering=1)  # noqa: SIM115 (closed below, after the emit)
     events._state["fh"] = fh
     events._stats.clear()
     events._stats.update({"llm_calls": 0, "input_tokens": 0, "output_tokens": 0,

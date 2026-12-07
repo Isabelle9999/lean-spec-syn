@@ -312,8 +312,9 @@ def run_static():
 
     # the prompt text synth.py sends the LLM for rust units: new spec form in,
     # old ∃r/ok-equation idiom and its regex fixups out.
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "synth.py"),
-               encoding="utf-8").read()
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "synth.py"),
+              encoding="utf-8") as f:
+        src = f.read()
     check("prompt teaches the ⦃ r => P r ⦄ spec form", "⦃ r => P r ⦄" in src)
     check("prompt teaches ⦃ ⦄div for loop/recursive units", "⦃ ⦄div" in src)
     check("prompt no longer asks for the old `exists r, f x = ok r` idiom",
@@ -347,8 +348,9 @@ def run_static():
     check("a fixed theorem after prose, over several lines, with a `let`, is read whole",
           [(n, s) for n, s, _ in got] == [("c", "∀ (l : CList T), f l\n  ⦃ r => let y := r.1; y = 0#u32 ⦄div")],
           str(got))
-    strat = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "strategies.py"),
-                 encoding="utf-8").read()
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "strategies.py"),
+              encoding="utf-8") as f:
+        strat = f.read()
     check("every LLM reply goes through the one reader: no theorem regex is left",
           "re.search(r':\\s*(.*?)\\s*:='" not in src and "theorem\\s+(\\w+)\\s*:" not in src + strat
           and "(?:\\([^)]*\\)\\s*)*" not in src + strat)

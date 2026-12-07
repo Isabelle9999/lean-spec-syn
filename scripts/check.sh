@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# the merge check, run locally exactly as the GitHub workflow ran it (it was
-# replaced by this script in e3da018; the jobs below are its jobs):
+# the merge check. GitHub runs its static part on every pull request and push to
+# main (.github/workflows/check.yml: bash scripts/check.sh static); the whole of it
+# runs on the maintainer's machine, which has the Lean builds:
 #   - what is checked is the commit: a clean clone of HEAD, never the working
 #     tree, so an uncommitted or untracked file cannot make it pass;
 #   - lint, types, drift and the static tests run in fresh Python 3.12
-#     environments with requirements.txt installed from scratch (ruff at its
-#     latest release, pyright==1.1.391), the static tests with no Lean in sight;
-#   - the Lean tests run with $LSS_PYTHON on this machine (the self-hosted
-#     runner's setup), followed by a leftover-process check.
+#     environments with requirements-ci.txt installed from scratch, every
+#     package pinned by version and hash, the static tests with no Lean in sight
+#     and warnings as errors (an exception Python can only print fails too);
+#   - those packages are checked for known vulnerabilities (pip-audit), and the
+#     GitHub workflows for mistakes and security (actionlint, zizmor);
+#   - the Lean tests run with $LSS_PYTHON on this machine, followed by a
+#     leftover-process check.
 #   bash scripts/check.sh          everything (the merge criterion)
 #   bash scripts/check.sh static   lint, types, drift and static tests only (no Lean)
 # Python 3.12 is $LSS_CI_PYTHON, else python3.12 on PATH. the last line is
@@ -51,12 +55,11 @@ if [ -z "$ci_py" ] || ! "$ci_py" -c 'import sys; sys.exit(sys.version_info[:2] !
   fail+=("Python 3.12 (set LSS_CI_PYTHON to a python3.12, or put python3.12 on PATH)")
   finish
 fi
-venv() {  # venv <dir> <extra packages...>
-  local d=$1; shift
-  "$ci_py" -m venv "$d" && "$d/bin/python" -m pip install -q --upgrade pip \
-    && "$d/bin/python" -m pip install -q -r requirements.txt "$@"
+venv() {  # venv <dir>: requirements-ci.txt, every package checked against its pinned hash
+  "$ci_py" -m venv "$1" && "$1/bin/python" -m pip install -q --upgrade pip \
+    && "$1/bin/python" -m pip install -q --require-hashes -r requirements-ci.txt
 }
-run "environment: lint and types" venv "$work/tools" ruff pyright==1.1.391
+run "environment: lint and types" venv "$work/tools"
 run "environment: static tests" venv "$work/tests"
 TOOLS="$work/tools/bin/python"
 PY="$work/tests/bin/python"
@@ -65,10 +68,33 @@ PY="$work/tests/bin/python"
 # and ~/rust_benchmarks, and PATH loses every elan entry.
 bare_home=$(mktemp -d)
 bare_path=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.elan' | paste -sd: -)
-bare() { HOME="$bare_home" PATH="$bare_path" "$PY" "$@"; }
+# warnings are errors: a deprecation or a bad escape fails here, before it breaks the code.
+# so is an exception Python can only print ("Exception ignored in ...": raised in a
+# finalizer, such as the ResourceWarning of a file the garbage collector had to close),
+# which -W error cannot turn into a failure (pytest fails it the same way)
+bare() {
+  local out rc
+  out=$(mktemp)
+  HOME="$bare_home" PATH="$bare_path" "$PY" -W error "$@" 2>&1 | tee "$out"
+  rc=${PIPESTATUS[0]}
+  if grep -q "^Exception ignored" "$out"; then
+    echo "   an exception Python could only print (Exception ignored, above) fails this step"
+    rc=1
+  fi
+  rm -f "$out"
+  return "$rc"
+}
 
 run "lint" "$TOOLS" -m ruff check .
 run "types" "$TOOLS" -m pyright
+# the GitHub workflows: actionlint for mistakes GitHub would only report when it runs
+# them (its shellcheck and pyflakes passes off, so the result does not depend on what
+# else a machine has installed); zizmor for security (template injection, credentials,
+# permissions, unpinned actions, risky triggers), offline so no token is needed
+run "workflow" "$work/tools/bin/actionlint" -shellcheck= -pyflakes=
+run "workflow security" "$work/tools/bin/zizmor" --offline .github
+# known vulnerabilities (the Python Packaging Advisory Database) in every pinned package
+run "dependencies" "$work/tools/bin/pip-audit" -r requirements-ci.txt --require-hashes --disable-pip
 run "pins (static)" bare tests/test_pins.py --static
 run "manifest" bare scripts/derive_manifest.py --check
 run "compile" bare -m compileall -q .

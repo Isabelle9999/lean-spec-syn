@@ -17,13 +17,12 @@ import callgraph as _callgraph
 import lean_server as _lean_server
 
 def _key():
+    """the Anthropic API key, from ANTHROPIC_API_KEY only: no key is read from a file."""
     import os
-    k = os.environ.get("ANTHROPIC_API_KEY")
-    if k: return k.strip()
-    for p in [r"C:\Users\User\projects\anthropic_api.txt", "/mnt/c/Users/User/projects/anthropic_api.txt"]:
-        if os.path.exists(p):
-            with open(p) as f: return f.read().strip()
-    raise FileNotFoundError("No API key found")
+    k = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not k:
+        raise RuntimeError("set ANTHROPIC_API_KEY to an Anthropic API key")
+    return k
 _PROSE_PHRASES = ("Looking at", "Let me", "The key", "I need", "The issue", "The goal")
 _LEAN_START = re.compile(r'^\s*(theorem|example|def|∀|```)')
 

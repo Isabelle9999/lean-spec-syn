@@ -2,6 +2,7 @@
 no Lean."""
 import os
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
@@ -567,9 +568,9 @@ def run_full_select():
     try:
         with Patch((lss_config, "bench_cfg", cfg)), contextlib.redirect_stdout(io.StringIO()):
             split = bench.select(5, 0)
-            first = open(bench.SPLIT, encoding="utf-8").read()
+            first = Path(bench.SPLIT).read_text(encoding="utf-8")
             bench.select(5, 0)
-            second = open(bench.SPLIT, encoding="utf-8").read()
+            second = Path(bench.SPLIT).read_text(encoding="utf-8")
     finally:
         os.chdir(old_cwd)
     sets = split["dev"] + split["test"] + split["held_back"]

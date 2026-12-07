@@ -1,11 +1,13 @@
 import sys; import os; sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
 import argparse
+import atexit
 import builtins
 import contextvars
 import json
 import re
 import time
 import threading
+from pathlib import Path
 import lss_config as _lss_config
 
 from lean import LeanChecker, Cache, get_lean_calls, crate_env_error
@@ -36,7 +38,9 @@ def _start_log():
     ids = [int(m.group(1)) for f in os.listdir(".lss/runs") if (m := re.match(r"run_(\d+)\.", f))]
     _run_id = max(ids, default=0) + 1
     _log_path = f".lss/runs/run_{_run_id}.txt"
-    log_file = open(_log_path, "w", encoding="utf-8")
+    # open for the whole run, every print appending to it; closed at exit
+    log_file = open(_log_path, "w", encoding="utf-8")  # noqa: SIM115
+    atexit.register(log_file.close)
     orig = builtins.print
 
     def tee(*args, **kwargs):
@@ -277,7 +281,7 @@ def _write_pins_header():
         tc = "missing"
         tc_path = os.path.join(pdir, "lean-toolchain")
         if os.path.exists(tc_path):
-            tc = open(tc_path).read().strip()
+            tc = Path(tc_path).read_text(encoding="utf-8").strip()
         print(f"  project={name} toolchain={tc}")
         mf_path = os.path.join(pdir, "lake-manifest.json")
         if os.path.exists(mf_path):
