@@ -5,8 +5,9 @@
 #   - what is checked is the commit: a clean clone of HEAD, never the working
 #     tree, so an uncommitted or untracked file cannot make it pass;
 #   - lint, types, drift and the static tests run in fresh Python 3.12
-#     environments with requirements.txt installed from scratch (ruff at its
-#     latest release, pyright==1.1.391), the static tests with no Lean in sight;
+#     environments with requirements-ci.txt installed from scratch, every
+#     package pinned by version and hash, the static tests with no Lean in sight;
+#   - those packages are checked for known vulnerabilities (pip-audit);
 #   - the Lean tests run with $LSS_PYTHON on this machine, followed by a
 #     leftover-process check.
 #   bash scripts/check.sh          everything (the merge criterion)
@@ -52,12 +53,11 @@ if [ -z "$ci_py" ] || ! "$ci_py" -c 'import sys; sys.exit(sys.version_info[:2] !
   fail+=("Python 3.12 (set LSS_CI_PYTHON to a python3.12, or put python3.12 on PATH)")
   finish
 fi
-venv() {  # venv <dir> <extra packages...>
-  local d=$1; shift
-  "$ci_py" -m venv "$d" && "$d/bin/python" -m pip install -q --upgrade pip \
-    && "$d/bin/python" -m pip install -q -r requirements.txt "$@"
+venv() {  # venv <dir>: requirements-ci.txt, every package checked against its pinned hash
+  "$ci_py" -m venv "$1" && "$1/bin/python" -m pip install -q --upgrade pip \
+    && "$1/bin/python" -m pip install -q --require-hashes -r requirements-ci.txt
 }
-run "environment: lint and types" venv "$work/tools" ruff pyright==1.1.391
+run "environment: lint and types" venv "$work/tools"
 run "environment: static tests" venv "$work/tests"
 TOOLS="$work/tools/bin/python"
 PY="$work/tests/bin/python"
@@ -70,6 +70,8 @@ bare() { HOME="$bare_home" PATH="$bare_path" "$PY" "$@"; }
 
 run "lint" "$TOOLS" -m ruff check .
 run "types" "$TOOLS" -m pyright
+# known vulnerabilities (the Python Packaging Advisory Database) in every pinned package
+run "dependencies" "$work/tools/bin/pip-audit" -r requirements-ci.txt --require-hashes --disable-pip
 run "pins (static)" bare tests/test_pins.py --static
 run "manifest" bare scripts/derive_manifest.py --check
 run "compile" bare -m compileall -q .
