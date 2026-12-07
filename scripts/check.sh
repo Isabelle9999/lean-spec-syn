@@ -7,7 +7,8 @@
 #   - lint, types, drift and the static tests run in fresh Python 3.12
 #     environments with requirements-ci.txt installed from scratch, every
 #     package pinned by version and hash, the static tests with no Lean in sight;
-#   - those packages are checked for known vulnerabilities (pip-audit);
+#   - those packages are checked for known vulnerabilities (pip-audit), and the
+#     GitHub workflows for mistakes and security (actionlint, zizmor);
 #   - the Lean tests run with $LSS_PYTHON on this machine, followed by a
 #     leftover-process check.
 #   bash scripts/check.sh          everything (the merge criterion)
@@ -70,6 +71,12 @@ bare() { HOME="$bare_home" PATH="$bare_path" "$PY" "$@"; }
 
 run "lint" "$TOOLS" -m ruff check .
 run "types" "$TOOLS" -m pyright
+# the GitHub workflows: actionlint for mistakes GitHub would only report when it runs
+# them (its shellcheck and pyflakes passes off, so the result does not depend on what
+# else a machine has installed); zizmor for security (template injection, credentials,
+# permissions, unpinned actions, risky triggers), offline so no token is needed
+run "workflow" "$work/tools/bin/actionlint" -shellcheck= -pyflakes=
+run "workflow security" "$work/tools/bin/zizmor" --offline .github
 # known vulnerabilities (the Python Packaging Advisory Database) in every pinned package
 run "dependencies" "$work/tools/bin/pip-audit" -r requirements-ci.txt --require-hashes --disable-pip
 run "pins (static)" bare tests/test_pins.py --static
