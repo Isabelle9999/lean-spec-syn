@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# the merge check, run locally exactly as the GitHub workflow ran it (it was
-# replaced by this script in e3da018; the jobs below are its jobs):
+# the merge check. GitHub runs its static part on every pull request and push to
+# main (.github/workflows/check.yml: bash scripts/check.sh static); the whole of it
+# runs on the maintainer's machine, which has the Lean builds:
 #   - what is checked is the commit: a clean clone of HEAD, never the working
 #     tree, so an uncommitted or untracked file cannot make it pass;
 #   - lint, types, drift and the static tests run in fresh Python 3.12
 #     environments with requirements.txt installed from scratch (ruff at its
 #     latest release, pyright==1.1.391), the static tests with no Lean in sight;
-#   - the Lean tests run with $LSS_PYTHON on this machine (the self-hosted
-#     runner's setup), followed by a leftover-process check.
+#   - the Lean tests run with $LSS_PYTHON on this machine, followed by a
+#     leftover-process check.
 #   bash scripts/check.sh          everything (the merge criterion)
 #   bash scripts/check.sh static   lint, types, drift and static tests only (no Lean)
 # Python 3.12 is $LSS_CI_PYTHON, else python3.12 on PATH. the last line is

@@ -1,0 +1,37 @@
+# the merge check's static part on GitHub, by the same script as on the maintainer's
+# machine: bash scripts/check.sh static (lint, types, drift and the static tests,
+# in fresh Python 3.12 environments). the Lean tests need the pinned
+# Lean, Aeneas and Mathlib builds and the translated crates, and run with
+# bash scripts/check.sh on that machine. actions are pinned to a commit.
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: static merge check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: bash scripts/check.sh static
+        env:
+          LSS_CI_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: bash scripts/check.sh static
