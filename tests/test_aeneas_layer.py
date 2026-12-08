@@ -113,6 +113,34 @@ def run_static():
     check("rust unit the Aeneas layer cannot prove: unproved, with no general tactic, hammer or decomposition",
           checker.calls == ["aeneas"] and out[0]["status"] == "unproved", f"{checker.calls} {out[0]['status']}")
 
+    # a candidate the gate rejects is repaired from the gate's error: twice for Rust,
+    # with the Aeneas vocabulary, once for pure Lean
+    def repairs(source):
+        asked, fails = [], [2]
+
+        class _LLM:
+            def _ask(self, prompt):
+                asked.append(prompt)
+                return "theorem t1 : forall n, f n = f n := sorry"
+
+        def gate_check(*a, **k):
+            fails[0] -= 1
+            ok = fails[0] < 0
+            return [{"gate": "wf", "check": c, "ok": ok, "detail": "" if ok else "Invalid field `size`"}
+                    for c in gate.checks_for(k.get("source", a[-1] if a else None))]
+        old = gate.check_candidate
+        gate.check_candidate = gate_check
+        try:
+            out = synth.validate([_spec("f")], "def f (n : Nat) : Nat := n", [], _StubChecker(), llm=_LLM(),
+                                 func_name="f", project_dir="/tmp", source=source)
+        finally:
+            gate.check_candidate = old
+        return asked, out[0]["status"]
+    rust_asked, rust_status = repairs("rust-aeneas")
+    lean_asked, lean_status = repairs(None)
+    check("a Rust candidate the gate rejects gets two repairs, each shown the gate's error and the Aeneas vocabulary",
+          len(rust_asked) == 2 and all("Invalid field `size`" in p and "AENEAS VALUES" in p for p in rust_asked)
+          and rust_status != "rejected", f"{len(rust_asked)} {rust_status}")
     import callgraph
 
     class _DivGraph:
@@ -131,6 +159,9 @@ def run_static():
         callgraph.for_project = old_fp
     check("⦃ ⦄div is allowed for a unit that can diverge or recurses, named with or without its crate",
           divs == [True, True, False], str(divs))
+    check("a pure Lean candidate gets one repair, without the Aeneas vocabulary",
+          len(lean_asked) == 1 and "AENEAS VALUES" not in lean_asked[0] and lean_status == "rejected",
+          f"{len(lean_asked)} {lean_status}")
 
     # a spec proved later in the pass gives an earlier one of the same function
     class _Later(_StubChecker):

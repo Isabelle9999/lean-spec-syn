@@ -1620,8 +1620,11 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                     # repair can fix it. fail loudly instead of burning a retry.
                     detail = next((v["detail"] for v in verdicts if not v.get("ok")), "")
                     raise RuntimeError(f"well-formedness gate environment unavailable: {detail}")
-                if not ok and llm and spec.get("_g1_retries", 0) < 1:
-                    spec["_g1_retries"] = 1
+                # a Rust candidate gets two repairs, each from the error the last one left
+                # (self-repair with compiler feedback gains little after the second round:
+                # Chen et al. 2023, "Teaching Large Language Models to Self-Debug")
+                while not ok and llm and spec.get("_g1_retries", 0) < (2 if _gate.is_rust(source) else 1):
+                    spec["_g1_retries"] = spec.get("_g1_retries", 0) + 1
                     bad_check = _gate.failing_check(verdicts)
                     detail = next((v["detail"] for v in verdicts if not v.get("ok")), "")
                     fix_prompt = (
@@ -1634,11 +1637,13 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                         f"- wrong argument count: check the function signature\n"
                         f"- undefined name: use the exact names from the function definition\n"
                         f"- type mismatch: match the exact types in the function signature\n"
-                        f"- missing precondition parameter: include (h : f_precond args) if the function has one\n"
-                        f"- conclusion_shape: the conclusion must apply the function to its own distinct bound variables, exactly once\n"
+                        + ("" if _gate.is_rust(source) else
+                           "- missing precondition parameter: include (h : f_precond args) if the function has one\n")
+                        + f"- conclusion_shape: the conclusion must apply the function to its own distinct bound variables, exactly once\n"
                         f"- vocabulary: the postcondition may not name the unit itself or any other crate function outside the call\n"
                         f"- decidable: use a decidable postcondition (avoid unbounded quantifiers)\n\n"
-                        f"Return ONLY the fixed theorem line: theorem name : fixed_statement := sorry"
+                        + (RUST_VALUES + "\n" if _gate.is_rust(source) else "")
+                        + f"Return ONLY the fixed theorem line: theorem name : fixed_statement := sorry"
                     )
                     fixed = llm._ask(fix_prompt)
                     if fixed:
