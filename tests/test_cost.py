@@ -819,6 +819,16 @@ def run_static_context():
         check("nothing the unit does not reach is included",
               "m.unrelated" not in text and "inductive m.Other" not in text and "def m.leaf" not in text, text)
         check("the context is a fraction of the whole crate", len(text) < len(CRATE_TEXT), f"{len(text)} vs {len(CRATE_TEXT)}")
+        aliases = ("@[reducible]\ndef sha3.keccak4x.Lane4 := Array Std.U64 4#usize\n\n"
+                   "@[reducible]\ndef sha3.OneShot (N : Std.Usize) (B :\n  Std.U32) :=\nUnit\n\n"
+                   "@[reducible]\ndef sha3.Lane4.Insts.CoreCloneClone : core.clone.Clone sha3.keccak4x.Lane4 := {}\n\n"
+                   "def sha3.R : Std.U32 := 24#u32\n")
+        named = lean._types_named(aliases, "def f (x : sha3.keccak4x.Lane4) (y : sha3.OneShot 1#usize 2#u32) : "
+                                           "Result Std.U32 := sha3.R sha3.Lane4.Insts.CoreCloneClone")
+        check("a type alias Aeneas writes as a reducible def comes along, with or without binders; "
+              "a trait instance or a constant does not",
+              named == ["@[reducible]\ndef sha3.keccak4x.Lane4 := Array Std.U64 4#usize",
+                        "@[reducible]\ndef sha3.OneShot (N : Std.Usize) (B :\n  Std.U32) :=\nUnit"], str(named))
         checker._aeneas_env["/crate"] = {"admitted": [("lss_admitted_0", "∀ p, m.callee p ⦃ r => r = p.second ⦄", "step*",
                                                        "C.m.callee")]}
         text = checker.unit_context("/crate", "m.top")

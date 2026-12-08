@@ -435,7 +435,11 @@ def _aeneas_layer_text():
     return _aeneas_layer_cache
 
 
-_TYPE_DECL = re.compile(r"^(?:@\[[^\]\n]*\]\s*)?(?:structure|inductive)\s+([\w.]+)", re.MULTILINE)
+# a crate type: a structure or inductive, or an alias Aeneas writes as `@[reducible] def T
+# (binders) := ...` with no type after the name (SymCrypt's `def sha3.keccak4x.Lane4 :=
+# Array Std.U64 4#usize`; a trait instance's `@[reducible] def X : Clone T := ...` is not one)
+_TYPE_DECL = re.compile(r"^(?:@\[[^\]\n]*\]\s*)?(?:structure|inductive)\s+([\w.]+)"
+                        r"|^@\[reducible\]\s*def\s+([\w.]+)(?:\s|\([^()]*\))*:=", re.MULTILINE)
 
 
 def _types_named(crate_text, text):
@@ -444,7 +448,7 @@ def _types_named(crate_text, text):
     blocks = {}
     for m in _TYPE_DECL.finditer(crate_text):
         end = crate_text.find("\n\n", m.end())
-        blocks[m.group(1)] = crate_text[m.start():end if end >= 0 else len(crate_text)].strip()
+        blocks[m.group(1) or m.group(2)] = crate_text[m.start():end if end >= 0 else len(crate_text)].strip()
     seen, grew = set(), True
     while grew:
         grew = False
