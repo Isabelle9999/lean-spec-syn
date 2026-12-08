@@ -249,12 +249,17 @@ def run_full():
         r = server.check(base + extra, timeout=timeout)
         return r
 
-    # the shape SymCrypt's mont_mul leaves: a masked value times a constant, and a
+    # the shapes SymCrypt's mont_mul leaves: a masked value times a constant, with the
+    # mask in the goal or, as step* leaves it, in an assumption on values; and a
     # product of two bounded values
     r = run("masks and products", """
 theorem t_mask (i : Aeneas.Std.U32) (inv : Aeneas.Std.U32) (h : inv = i &&& 65535#u32) :
     inv.val * 3329 ≤ Aeneas.Std.U32.max := by
   subst h; scalar_tac
+
+theorem t_mask_hyp (i : Aeneas.Std.U32) (inv : Aeneas.Std.U32) (h : inv.val = i.val &&& 65535) :
+    inv.val * 3329 ≤ Aeneas.Std.U32.max := by
+  scalar_tac
 
 theorem t_product (a b : Aeneas.Std.U32) (ha : a.val < 3329) (hb : b.val ≤ 65535) :
     a.val * b.val ≤ Aeneas.Std.U32.max := by
