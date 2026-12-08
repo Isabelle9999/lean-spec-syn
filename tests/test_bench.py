@@ -653,9 +653,12 @@ def run_static_full_run():
             return str(e)
         return ""
 
-    def events_file(n, tag, project, done, pins=None):
+    def events_file(n, tag, project, done, pins=None, rules=None):
         with open(f".lss/runs/run_{n}.events.jsonl", "w") as f:
             f.write(json.dumps({"kind": "run_start", "tag": tag, "project": project, "pins": pins}) + "\n")
+            for u, ok in (rules or {}).items():  # a proved verdict, ruling out a wrong result or not
+                f.write(json.dumps({"kind": "verdict", "unit": u, "status": "proved", "rules_out_wrong": bool(ok),
+                                    "narrow": ok == "narrow"}) + "\n")
             for u, st in done.items():
                 f.write(json.dumps({"kind": "unit_result", "unit": u, "status": st, "seconds": 1,
                                     "proved": 1, "generated": 1}) + "\n")
@@ -714,8 +717,9 @@ def run_static_full_run():
                   and "changed since tag a1 began" in why[2], str(why))
             os.remove(".lss/runs/run_10.events.jsonl")
 
-            events_file(10, "a1", "/s/a", {"rust_g": "proved_partial"}, now)
-            events_file(11, "a1", "/s/b", {"rust_h": "proved_total", "rust_k": "unknown"}, now)
+            events_file(10, "a1", "/s/a", {"rust_g": "proved_partial"}, now, rules={"rust_g": "narrow"})
+            events_file(11, "a1", "/s/b", {"rust_h": "proved_total", "rust_k": "unknown"}, now,
+                        rules={"rust_h": True})
             check("a tag's events files are read in run order (run_9 before run_10)",
                   [os.path.basename(p) for p, _ in bench._tag_events("a1")]
                   == ["run_9.events.jsonl", "run_10.events.jsonl", "run_11.events.jsonl"])
@@ -730,6 +734,10 @@ def run_static_full_run():
             check("the report of all gives each set's yield apart, and the code the run used",
                   sets == ["set dev", "set held_back", "set test"]
                   and f"code: {now['repo']}\n" in out.getvalue(), out.getvalue())
+            check("the report counts a function whose spec rules out a wrong result apart from one whose specs do "
+                  "only on a narrow set of inputs (a loop's empty range) or only say the call succeeds",
+                  "a proved spec that rules out a wrong result: 1 of 4; only on a narrow set of inputs: 1; "
+                  "proved specs that only say the call succeeds: 0; not checked: 1" in out.getvalue(), out.getvalue())
 
             # crates outside the split: every function with a body, no --final needed
             calls.clear()
@@ -762,14 +770,17 @@ def run_static_full_run():
     os.chdir(tempfile.mkdtemp())
     try:
         events.configure(1, {})
-        proved = {"stmt": "f x ⦃ r => r = x ⦄", "proof": "unfold f; step*", "axioms": ["propext", "Quot.sound"]}
+        proved = {"stmt": "f x ⦃ r => r = x ⦄", "proof": "unfold f; step*", "axioms": ["propext", "Quot.sound"],
+                  "bounded": {"status": "pass", "rules_out_wrong": True}}
         synth._verdict(proved, status="proved", method="aeneas:a")
         synth._verdict({"stmt": "g x ⦃ r => r = x ⦄", "proof": "stale"}, status="unproved", method="")
         evs = [e for e in _read_events(events.log_path()) if e["kind"] == "verdict"]
     finally:
         os.chdir(old_cwd)
-    check("a proved verdict records its proof and the axioms the kernel found; any other verdict neither",
+    check("a proved verdict records its proof, the axioms the kernel found and whether it rules out a wrong "
+          "result; any other verdict none of them",
           evs[0].get("proof") == "unfold f; step*" and evs[0].get("axioms") == ["propext", "Quot.sound"]
+          and evs[0].get("rules_out_wrong") is True and "rules_out_wrong" not in evs[1]
           and "proof" not in evs[1] and "axioms" not in evs[1], str(evs))
 
 

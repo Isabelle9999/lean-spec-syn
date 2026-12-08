@@ -1404,7 +1404,9 @@ def _verdict(spec, **fields):
     what makes it a proof) and the proof's tactic, when the layer that proved it gives
     one, so the result can be audited and replayed from the events alone."""
     if fields.get("status") == "proved":
-        fields = {"axioms": spec.get("axioms", []), "proof": spec.get("proof", ""), **fields}
+        fields = {"axioms": spec.get("axioms", []), "proof": spec.get("proof", ""),
+                  "rules_out_wrong": (spec.get("bounded") or {}).get("rules_out_wrong"),
+                  "narrow": (spec.get("bounded") or {}).get("warning") == "narrow", **fields}
     events.emit("verdict", stmt=spec["stmt"], **fields)
 
 
