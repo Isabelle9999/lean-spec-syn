@@ -792,13 +792,18 @@ def run_static_llm_log():
 
     print("[llm log]")
 
-    class _Reply:
-        model = "claude-sonnet-4-6"
-        content = [type("T", (), {"text": "theorem t : True := sorry"})()]
-        usage = type("U", (), {"input_tokens": 10, "output_tokens": 5})()
+    class _Reply:  # as Claude Opus 5.5 answers: thinking first, then the text, under a dated name
+        model = "claude-opus-5-5-20260922"
+        stop_reason = "end_turn"
+        content = [type("B", (), {"type": "thinking", "thinking": ""})(),
+                   type("B", (), {"type": "text", "text": "theorem t : True := sorry"})()]
+        usage = type("U", (), {"input_tokens": 1_000_000, "output_tokens": 1_000_000})()
+
+    asked = []
 
     class _Messages:
         def create(self, **kw):
+            asked.append(kw)
             return _Reply()
 
     llm = synth.LLMClient.__new__(synth.LLMClient)
@@ -811,6 +816,12 @@ def run_static_llm_log():
         evs = [e for e in _read_events(events.log_path()) if e["kind"] == "llm"]
     finally:
         os.chdir(old)
+    check("Claude Opus 5.5 is asked, with room to think; the reply is its text blocks, priced as Opus 5.5 "
+          "($4 + $20 per million) whatever name served it",
+          asked and asked[0]["model"] == "claude-opus-5-5" and asked[0]["max_tokens"] == 16000
+          and evs and evs[0].get("response") == "theorem t : True := sorry" and abs(evs[0].get("usd", 0) - 24.0) < 1e-9
+          and evs[0].get("served") == "claude-opus-5-5-20260922" and evs[0].get("stop_reason") == "end_turn",
+          str({k: str(v)[:40] for k, v in (evs[0] if evs else {}).items()}))
     check("an llm event holds the prompt and the reply, each cut at LOG_CHARS",
           len(evs) == 1 and evs[0].get("prompt", "").startswith("lean 4 function: f")
           and len(evs[0]["prompt"]) == synth.LOG_CHARS and evs[0].get("response") == "theorem t : True := sorry",

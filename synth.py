@@ -93,6 +93,13 @@ RUST_VALUES = (
     "- a theorem names no crate function but the one under test, called once on its own\n"
     "  variables; a crate constant that is a value (Q) may appear\n"
 )
+# the model every spec is asked of, and what each call may write. Claude Opus 5.5 always
+# thinks first (adaptive, default effort medium) and its thinking counts against
+# max_tokens, so the 4,096 that held a reply of about 1,000 tokens leaves it too little
+# ("leave room in max_tokens for the thinking": platform.claude.com, What's new in
+# Claude Opus 5.5); a reply cut short is recorded (stop_reason max_tokens)
+MODEL = "claude-opus-5-5"
+MAX_TOKENS = 16000
 # the most characters of one prompt or reply an llm event keeps (the longest prompt in
 # the SymCrypt pilot was about 40,000 characters)
 LOG_CHARS = 60000
@@ -115,8 +122,8 @@ class LLMClient:
             _lean_server.cancel_point()  # Cancelled is a BaseException: the retry below lets it through
             try:
                 r = self.c.messages.create(
-                    model="claude-sonnet-4-6",
-                    max_tokens=4096,
+                    model=MODEL,
+                    max_tokens=MAX_TOKENS,
                     messages=[{"role": "user", "content": prompt}]
                 )
                 wall_s = time.time() - t0
@@ -128,19 +135,20 @@ class LLMClient:
                 usage_dict = {"input_tokens": inp, "output_tokens": out,
                               "cache_read_input_tokens": cr,
                               "cache_creation_input_tokens": cw}
-                usd = pricing.cost_usd(r.model, usage_dict)
-                self._last_response = r.content[0].text
+                usd = pricing.cost_usd(MODEL, usage_dict)  # priced as asked; r.model is what served it
+                # the reply's text blocks, by type: a reply can open with thinking blocks
+                self._last_response = "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
                 # the prompt and the reply, so a run's events say what the model was shown
                 # and what it wrote (a rejected candidate is read against its prompt)
-                events.emit("llm", model=r.model, method=self._method_ctx,
-                            input_tokens=inp, output_tokens=out,
+                events.emit("llm", model=MODEL, served=r.model, stop_reason=getattr(r, "stop_reason", None),
+                            method=self._method_ctx, input_tokens=inp, output_tokens=out,
                             cache_read_input_tokens=cr, cache_creation_input_tokens=cw,
                             usd=usd, wall_s=wall_s, attempt=attempt, ok=True,
                             prompt=prompt[:LOG_CHARS], response=self._last_response[:LOG_CHARS])
                 _lean_server.cancel_point()
                 return self._last_response
             except Exception as e:
-                events.emit("llm", model="claude-sonnet-4-6", method=self._method_ctx,
+                events.emit("llm", model=MODEL, method=self._method_ctx,
                             ok=False, error_class=type(e).__name__, attempt=attempt,
                             wall_s=time.time() - t0)
                 if attempt < 2:
