@@ -77,6 +77,10 @@ CRATE_CTX = "import Aeneas\nimport Crate.Code.Funs\nimport Crate.Code.Types\nope
 class _Graph:
     crate = "Crate"
     crate_text = "import Aeneas\n-- the crate\n"
+    names: set = set()
+
+    def is_constant(self, n):
+        return False
 
 
 def _routed_checker(fake):
@@ -244,6 +248,9 @@ class _UnitGraph:
         return []
 
     def recursive(self, unit):
+        return False
+
+    def is_constant(self, unit):
         return False
 
 
@@ -416,12 +423,11 @@ def run_static_attempts():
     code = (fake.sent[0]["code"] if fake.sent else "").replace("\\n", "\n")
     q_part = code.split("name:_aeneas_q", 1)[0].rsplit("theorem _aeneas_q", 1)[-1]
     u_part = code.split("name:_aeneas_u", 1)[0].rsplit("theorem _aeneas_u", 1)[-1].split(":= by", 1)[-1]
-    check("constants unfolded, branches split and equalities taken on values, then the closers",
-          "unfold f\n  try simp only [global_simps] at *\n  step*\n  all_goals (try split)" in q_part
+    check("branches split and equalities taken on values, then the closers; no unfolding of every global",
+          "unfold f\n  step*\n  all_goals (try split)" in q_part and "global_simps" not in code
           and "Aeneas.Std.UScalar.eq_equiv" in q_part and "(agrind; done) | grind" in q_part, q_part[:400])
     check("callees with no spec of their own are opened with the function, enum arguments split",
-          "unfold f C.g\n  all_goals (try cases_type* C.Mode)\n  try simp only [global_simps] at *\n"
-          "  all_goals (try step*)" in u_part, u_part[:300])
+          "unfold f C.g\n  all_goals (try cases_type* C.Mode)\n  all_goals (try step*)" in u_part, u_part[:300])
     check("a recursive callee, one with a proved spec, one with no code and a type that is not an enum are left alone",
           "C.rec" not in u_part and "C.done" not in u_part and "C.h" not in u_part
           and "C.Tree" not in u_part and "C.Pair" not in u_part, u_part[:300])
@@ -1219,7 +1225,64 @@ def run_static_journal():
               not st3["admitted"] and "1 of 2 entries; failed: lss_admitted_4" in out.getvalue(), out.getvalue())
 
 
+def run_static_constants():
+    """a crate's scalar constants reach the solvers as value lemmas; only a struct constant
+    the unit's code names is unfolded; a value lemma Lean rejects costs only itself."""
+    print("=== static: the crate's constants ===")
+    import contextlib
+    import io
+    import lean
+    import lean_server
+
+    class _ConstGraph:
+        crate = "symcrust"
+        texts = {"symcrust.mlkem.ntt.Q": "@[global_simps, irreducible]\ndef mlkem.ntt.Q : Std.U32 :=\n  3329#u32",
+                 "symcrust.mlkem.ntt.NEG": "def mlkem.ntt.NEG : Std.I16 := -3327#i16",
+                 "symcrust.mlkem.key.PARAMS": "def mlkem.key.PARAMS : mlkem.key.InternalParams :=\n  { n_rows := 2#u8 }",
+                 "symcrust.mlkem.ntt.ZETA": "def mlkem.ntt.ZETA : Array Std.U16 128#usize :=\n  Array.make 128#usize [1#u16]",
+                 "symcrust.mlkem.SIZE": "def mlkem.SIZE : Result Std.Usize := 2#usize * 32#usize",
+                 "symcrust.mlkem.f": "def mlkem.f (x : Std.U32) : Result Std.U32 := do\n"
+                                     "  let p := mlkem.key.PARAMS\n  let z := mlkem.ntt.ZETA\n  x + mlkem.ntt.Q"}
+        names = set(texts)
+
+        def def_text(self, n):
+            return self.texts.get(n)
+
+        def is_constant(self, n):
+            return n != "symcrust.mlkem.f" and n != "symcrust.mlkem.SIZE"
+    g = _ConstGraph()
+    lemmas = lean.constant_val_lemmas(g).splitlines()
+    check("each scalar constant's value becomes a lemma the solvers use, proved by unfolding it; "
+          "a struct, a table and a computed constant do not",
+          lemmas == ["@[simp, scalar_tac_simps, agrind =, grind =] theorem lss_val_0 : symcrust.mlkem.ntt.NEG.val = -3327 "
+                     ":= by unfold symcrust.mlkem.ntt.NEG; rfl",
+                     "@[simp, scalar_tac_simps, agrind =, grind =] theorem lss_val_1 : symcrust.mlkem.ntt.Q.val = 3329 "
+                     ":= by unfold symcrust.mlkem.ntt.Q; rfl"], str(lemmas))
+    check("only a struct constant the unit's code names is unfolded, never a scalar or a table",
+          lean.unfold_constants(g, ["symcrust.mlkem.f"]) == "\n  try simp only [symcrust.mlkem.key.PARAMS] at *"
+          and lean.unfold_constants(g, ["symcrust.mlkem.ntt.Q"]) == "", lean.unfold_constants(g, ["symcrust.mlkem.f"]))
+
+    class _Server:
+        def __init__(self):
+            self.sent, self.env = [], 10
+
+        def check(self, code, timeout=None, env=None):
+            self.sent.append((code, env))
+            bad = "lss_val_0" in code  # Lean rejects this lemma, alone or with the others
+            if bad:
+                return lean_server.CheckResult(stdout="error: unsolved goals", stderr="", rc=0, via="repl", new_env=None)
+            self.env += 1
+            return lean_server.CheckResult(stdout="", stderr="", rc=0, via="repl", new_env=self.env)
+    server, out = _Server(), io.StringIO()
+    with contextlib.redirect_stdout(out):
+        env = lean.LeanChecker()._add_val_lemmas(server, g, 10)
+    check("a value lemma Lean rejects is left out and named; the others are kept, in one env after another",
+          env == 11 and [e for _, e in server.sent] == [10, 10, 10] and "lss_val_0 : symcrust.mlkem.ntt.NEG" in out.getvalue(),
+          f"{env} {server.sent} {out.getvalue()}")
+
+
 if static:
+    run_static_constants()
     run_static_journal()
     run_static_routing()
     run_static_hammer_closer()
