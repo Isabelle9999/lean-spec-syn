@@ -425,6 +425,7 @@ def run_static_attempts():
     u_part = code.split("name:_aeneas_u", 1)[0].rsplit("theorem _aeneas_u", 1)[-1].split(":= by", 1)[-1]
     check("branches split and equalities taken on values, then the closers; no unfolding of every global",
           "unfold f\n  step*\n  all_goals (try split)" in q_part and "global_simps" not in code
+          and "| (scalar_tac +nonLin; done) | (agrind; done)" in q_part
           and "Aeneas.Std.UScalar.eq_equiv" in q_part and "(agrind; done) | grind" in q_part, q_part[:400])
     check("callees with no spec of their own are opened with the function, enum arguments split",
           "unfold f C.g\n  all_goals (try cases_type* C.Mode)\n  all_goals (try step*)" in u_part, u_part[:300])

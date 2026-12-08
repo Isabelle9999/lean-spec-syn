@@ -248,8 +248,11 @@ HAMMER = "hammer { disableGrind := true }"
 # the closers after step*, in Aeneas's tutorial order (tests/lean/Tutorial/Solutions.lean:
 # `step*; simp; simp_lists [*]`, or `step*; agrind`); agrind and grind close the list
 # goals a shifted index leaves (`(x :: l)[i] = y` from `l[i - 1]? = some y`)
+# `scalar_tac +nonLin` for a product of two bounded values (`a * b_mont ≤ U32.max` with
+# a < Q and b_mont ≤ RMASK in mont_mul; Aeneas ScalarTac/Tests.lean), which omega cannot
 AENEAS_CLOSE = ("all_goals (try simp)\n  all_goals (try simp_lists [*])\n  "
-                "all_goals first | (simp_all; done) | (simp_all <;> scalar_tac; done) | (agrind; done) | grind")
+                "all_goals first | (simp_all; done) | (simp_all <;> scalar_tac; done) | (scalar_tac +nonLin; done) "
+                "| (agrind; done) | grind")
 # a step* left at a branch splits it and steps on, twice (an `if` inside a do block)
 AENEAS_SPLIT = "\n  all_goals (try split)\n  all_goals (try step*)" * 2
 # a crate constant that is a scalar value (`def mlkem.ntt.Q : Std.U32 := 3329#u32`), as

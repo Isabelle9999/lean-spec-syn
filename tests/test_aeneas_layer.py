@@ -249,6 +249,20 @@ def run_full():
         r = server.check(base + extra, timeout=timeout)
         return r
 
+    # the shape SymCrypt's mont_mul leaves: a masked value times a constant, and a
+    # product of two bounded values
+    r = run("masks and products", """
+theorem t_mask (i : Aeneas.Std.U32) (inv : Aeneas.Std.U32) (h : inv = i &&& 65535#u32) :
+    inv.val * 3329 ≤ Aeneas.Std.U32.max := by
+  subst h; scalar_tac
+
+theorem t_product (a b : Aeneas.Std.U32) (ha : a.val < 3329) (hb : b.val ≤ 65535) :
+    a.val * b.val ≤ Aeneas.Std.U32.max := by
+  scalar_tac +nonLin
+""")
+    check("a masked value's bound reaches scalar_tac, and +nonLin bounds a product of two bounded values",
+          r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or "")), ((r.stdout or "") + (r.stderr or ""))[:400])
+
     for label, stmt in (("equation", SWAP_EQ), ("exists", SWAP_EX), ("exists-true", SWAP_EX_TRUE),
                         ("forall-arrow", SWAP_FORALL)):
         r = run(label, f"theorem t_{label.replace('-', '_')} : {stmt} := by\n"
