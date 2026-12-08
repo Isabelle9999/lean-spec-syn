@@ -46,6 +46,10 @@ class _StubChecker:
         import lean
         return lean.ProofResult(proved=False, method="", error="")
 
+    def run_pbt(self, code, stmt):  # an unproved spec's last check: no counterexample
+        import lean
+        return lean.PBTResult(passed=True, counterexample="", message="")
+
 
 def _spec(func):
     # mentions func twice so validate()'s vacuity check (gate 3) skips as relational
@@ -96,6 +100,18 @@ def run_static():
     synth.validate([_spec("f")], "def f (n : Nat) : Nat := n", [], checker,
                    func_name="f", project_dir="/tmp", source="rust-aeneas")
     check("rust unit: aeneas runs before try_proof", checker.calls == ["aeneas"], str(checker.calls))
+
+    # toggle on, rust unit the Aeneas layer cannot prove: the general layers never run
+    class _Fails(_StubChecker):
+        def try_aeneas(self, stmt, func, project_dir, candidate_id=None):
+            self.calls.append("aeneas")
+            return lean.ProofResult(proved=False, method="", error="")
+
+    checker = _Fails()
+    out = synth.validate([_spec("f")], "def f (n : Nat) : Nat := n", [], checker,
+                         func_name="f", project_dir="/tmp", source="rust-aeneas")
+    check("rust unit the Aeneas layer cannot prove: unproved, with no general tactic, hammer or decomposition",
+          checker.calls == ["aeneas"] and out[0]["status"] == "unproved", f"{checker.calls} {out[0]['status']}")
 
     # a spec proved later in the pass gives an earlier one of the same function
     class _Later(_StubChecker):

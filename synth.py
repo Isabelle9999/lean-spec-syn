@@ -1687,6 +1687,14 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                             print(f"  [g4] {spec['name']}: proved (aeneas) by {pr0.method}")
                         _verdict(spec, status="proved", method=pr0.method)
                         continue
+                    # the general layers below are built for pure Lean code: on the SymCrypt
+                    # pilot they proved 1 of 169 Rust specs in 1,312 Lean calls (3,000 s),
+                    # the Aeneas layer the other 168, so a Rust spec stops here
+                    if verbose:
+                        print(f"  [g4] {spec['name']}: the Aeneas layer failed, unproved")
+                    spec["status"] = "unproved"
+                    _verdict(spec, status="unproved", method="")
+                    continue
 
                 # gate 4: three-layer proof search
                 # layer 1: mathlib tactic portfolio
