@@ -113,6 +113,25 @@ def run_static():
     check("rust unit the Aeneas layer cannot prove: unproved, with no general tactic, hammer or decomposition",
           checker.calls == ["aeneas"] and out[0]["status"] == "unproved", f"{checker.calls} {out[0]['status']}")
 
+    import callgraph
+
+    class _DivGraph:
+        crate, names = "C", {"C.loop", "C.rec", "C.plain"}
+
+        def can_diverge(self, n):
+            return n == "C.loop"
+
+        def recursive(self, n):
+            return n == "C.rec"
+    old_fp = callgraph.for_project
+    callgraph.for_project = lambda p: _DivGraph()  # type: ignore[assignment]
+    try:
+        divs = [gate.may_diverge("/c", n) for n in ("loop", "C.rec", "plain")]
+    finally:
+        callgraph.for_project = old_fp
+    check("⦃ ⦄div is allowed for a unit that can diverge or recurses, named with or without its crate",
+          divs == [True, True, False], str(divs))
+
     # a spec proved later in the pass gives an earlier one of the same function
     class _Later(_StubChecker):
         def try_aeneas(self, stmt, func, project_dir, candidate_id=None):
@@ -733,9 +752,11 @@ def run_static_last_round():
 
         def _ask(self, prompt):
             return ""
-    old = (synth.validate, strategies.generate_failure_freedom)
+    import gate
+    old = (synth.validate, strategies.generate_failure_freedom, gate.may_diverge)
     synth.validate = lambda specs, *a, **k: [dict(x, status="unproved") for x in specs]  # type: ignore[assignment]
     strategies.generate_failure_freedom = lambda *a, **k: []  # type: ignore[assignment]
+    gate.may_diverge = lambda *a: False  # type: ignore[assignment]  # no crate under /p
     try:
         results = {}
         for source in ("rust-aeneas", None):
@@ -744,7 +765,7 @@ def run_static_last_round():
                              func_source="def f (x : Std.U32) : Result Std.U32 := ok x", source=source, project_dir="/p")
             results[source] = llm
     finally:
-        synth.validate, strategies.generate_failure_freedom = old
+        synth.validate, strategies.generate_failure_freedom, gate.may_diverge = old
     rust = results["rust-aeneas"]
     check("on the Rust track the last round asks through the spec prompt, with its Hoare-triple rules",
           any("Hoare triple on its own call" in f and "about f itself" in f for f in rust.focus) and not rust.raw,

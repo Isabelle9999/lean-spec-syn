@@ -64,6 +64,16 @@ def _parse_verdicts(text):
     return verdicts
 
 
+def may_diverge(project_dir, func_name):
+    """a Rust unit that loops or recurses, so a ⦃ ⦄div theorem about it is allowed.
+    callgraph keys everything by the crate-qualified name (FeatureSuite.search.linear_search),
+    while callers pass func_name as the crate's Lean source writes it inside its namespace
+    (search.linear_search): qualified before asking the graph."""
+    g = _callgraph.for_project(project_dir)
+    q = func_name if func_name in g.names else f"{g.crate}.{func_name}"
+    return g.can_diverge(q) or g.recursive(q)
+
+
 @events.layer("gate")
 def check_candidate(lean_checker, candidate_text, func_name, lean_code, project_dir, source, helpers=""):
     """run the well-formedness gate on `candidate_text` (a full, self-contained
@@ -87,13 +97,7 @@ def check_candidate(lean_checker, candidate_text, func_name, lean_code, project_
         # a spec may not name another crate function (it would restate the code), but may
         # name a constant that is a value (`r.val < mlkem.ntt.Q.val`), as the code does
         manifest_names = sorted(n for n in g.names if not g.is_constant(n))
-        # callgraph keys everything by the crate-qualified name (e.g.
-        # "FeatureSuite.search.linear_search"), but callers pass func_name the
-        # same unqualified way Lean source itself writes it inside the crate's namespace
-        # (e.g. "search.linear_search", matching unit: below) -- qualify before
-        # asking the graph about it.
-        qualified_func = func_name if func_name in g.names else f"{g.crate}.{func_name}"
-        allow_div = g.can_diverge(qualified_func) or g.recursive(qualified_func)
+        allow_div = may_diverge(project_dir, func_name)
         # the gate's own commands are elaborated before the crate's namespace is
         # entered (lean._aeneas_build_env), the candidate inside it
         env = state["env0"]

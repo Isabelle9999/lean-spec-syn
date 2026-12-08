@@ -888,6 +888,19 @@ def run_static_context():
     check("the Rust prompt shows a helper definition and says it calls no crate function",
           bool(sent) and "def toList {T : Type}" in sent[0] and "never a crate\n  function" in sent[0]
           and "(toList l)[i.val]?" in sent[0], (sent or [""])[0][-1500:])
+    sent.clear()
+    llm.generate_specs("import Aeneas\nimport C.Code.Funs\n", [], func_name="f",
+                       func_source="def f (x : Std.U32) : Result Std.U32 := ok x", rust=True)
+    llm.generate_specs("import Aeneas\nimport C.Code.Funs\n", [], func_name="f",
+                       func_source="def f (x : Std.U32) : Result Std.U32 := ok x", rust=True, may_diverge=True)
+    plain, loops = (sent + ["", ""])[:2]
+    check("a Rust unit's prompt asks first for what the function computes, in Aeneas's array, slice and scalar "
+          "vocabulary, without the pure-Lean categories or Mathlib's Array.size",
+          "1. what the function computes on every input it accepts" in plain and "`a[i]!` its element i" in plain
+          and "`s.len` (a Usize)" in plain and "Lean has no `x.0`" in plain
+          and "CATEGORY 1" not in plain and "Array.size" not in plain, plain[-2500:])
+    check("⦃ ⦄div is offered only to a unit that loops or recurses",
+          "⦄div" not in plain and "so you may instead write\n  f args ⦃ r => P r ⦄div" in loops, loops[-2500:])
     import synth
     check("a proof error naming an unknown identifier the statement uses marks the statement malformed, "
           "in this Lean's wording and the older one, and only the whole name counts (not the `a` in `r.val`)",
