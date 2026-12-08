@@ -1354,7 +1354,12 @@ def _llm_repair(llm, lean_code, spec, prev_proofs=None, verbose=False, debug_dir
     spec["status"] = "unproved"
 
 def _verdict(spec, **fields):
-    """one verdict event for spec, always with the statement it was decided on."""
+    """one verdict event for spec, always with the statement it was decided on; a
+    proved one also with the axioms its proof uses (the kernel's list: no sorryAx is
+    what makes it a proof) and the proof's tactic, when the layer that proved it gives
+    one, so the result can be audited and replayed from the events alone."""
+    if fields.get("status") == "proved":
+        fields = {"axioms": spec.get("axioms", []), "proof": spec.get("proof", ""), **fields}
     events.emit("verdict", stmt=spec["stmt"], **fields)
 
 

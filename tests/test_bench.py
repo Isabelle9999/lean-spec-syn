@@ -444,7 +444,7 @@ def run_static_bench():
                   and by_crate.get("/s/a", []) == want_a
                   and by_crate.get("/s/b", []) == [b for c, b in sorted(dev_keys) if c == "B"]
                   and env.get("LSS_BENCH_TAG") == "base"
-                  and env.get("LSS_CACHE_PATH") == os.path.join(".lss", "bench", "base", "cache.json")
+                  and env.get("LSS_CACHE_PATH") == os.path.join(".lss", "bench", "base", "cache-A.json")
                   and json.loads(env.get("LSS_OVERRIDES", "{}")) == {"proof": {"rust_hammer": True, "split_seconds": 60}},
                   f"{calls} {dev_keys}")
             check("a callee run only for its caller is listed apart and not counted",
@@ -607,12 +607,179 @@ class Patch:
             setattr(obj, name, value)
 
 
+def run_static_full_run():
+    """the full runs: the set all, crates outside the split, crates in parallel, resume."""
+    import contextlib
+    import io
+    import json
+    import subprocess
+    import tempfile
+    import threading
+    import callgraph
+    import loader
+    import lss_config
+    import run
+    from tools import bench
+
+    print("[full runs]")
+    graphs = {"/s/a": _FakeGraph("A", {"A.f": (10, [], False), "A.g": (30, ["A.f"], False), "A.o": (5, [], True)}),
+              "/s/b": _FakeGraph("B", {"B.h": (12, [], False), "B.k": (14, [], False)}),
+              "/s/c": _FakeGraph("C", {"C.p": (8, [], False), "C.q": (20, ["C.p"], False), "C.z": (3, [], True)})}
+    benches = {p: [{"name": "rust_" + n.split(".")[1], "lean_name": n} for n in g.defs] for p, g in graphs.items()}
+    cfg = lambda: {"suite": ["/s/a", "/s/b"], "dev_size": 2, "seed": 0}  # noqa: E731
+    calls = []
+    lock = threading.Lock()
+    both = threading.Barrier(2, timeout=10)  # broken unless two crates run at the same time
+
+    def fake_run(argv, stdout=None, stderr=None, env=None):
+        with lock:
+            calls.append((argv, env))
+        if parallel:
+            try:
+                both.wait()
+            except threading.BrokenBarrierError:  # the other crate never came: reported below
+                pass
+        return subprocess.CompletedProcess(argv, 0)
+
+    def ran():  # crate -> its functions, in any order (a crate's run.py sorts them callees first)
+        return {a[a.index("--rust-project") + 1]: sorted(a[a.index("--bench") + 1:a.index("--force-full")])
+                for a, _ in calls}
+
+    def refused(step):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                step()
+        except SystemExit as e:
+            return str(e)
+        return ""
+
+    def events_file(n, tag, project, done, pins=None):
+        with open(f".lss/runs/run_{n}.events.jsonl", "w") as f:
+            f.write(json.dumps({"kind": "run_start", "tag": tag, "project": project, "pins": pins}) + "\n")
+            for u, st in done.items():
+                f.write(json.dumps({"kind": "unit_result", "unit": u, "status": st, "seconds": 1,
+                                    "proved": 1, "generated": 1}) + "\n")
+
+    old_cwd = os.getcwd()
+    os.chdir(tempfile.mkdtemp())
+    parallel = False
+    try:
+        with Patch((callgraph, "for_project", lambda p: graphs[p]), (loader, "load_rust_project", lambda p: benches[p]),
+                   (loader, "load_manifest", lambda p: {}), (loader, "detect_crate", lambda p, m: graphs[p].crate),
+                   (lss_config, "bench_cfg", cfg), (subprocess, "run", fake_run)):
+            # a split with a function in each set: rust_f is held back with dev's rust_g
+            u = lambda c, b: {"crate": c, "bench": b, "lean_name": f"{c}.{b[5:]}", "kinds": []}  # noqa: E731
+            split = {"suite": {"A": 2, "B": 2}, "dev": [u("A", "rust_g")], "held_back": [u("A", "rust_f")],
+                     "test": [u("B", "rust_h"), u("B", "rust_k")]}
+            os.makedirs("bench")
+            with open(bench.SPLIT, "w", encoding="utf-8") as f:
+                json.dump(split, f)
+            why = refused(lambda: bench.run("all", "a1", {}, checker=_Builds()))
+            check("the set all holds the test set, so it runs only with --final", "--final" in why and not calls, why)
+
+            parallel = True
+            with contextlib.redirect_stdout(io.StringIO()):
+                bench.run("all", "a1", {}, final=True, checker=_Builds(), jobs=2)
+            parallel = False
+            with open(".lss/bench/a1/meta.json", encoding="utf-8") as f:
+                meta = json.load(f)
+            want = {f"{u['bench']}@{u['crate']}": n for n in ("dev", "held_back", "test") for u in split[n]}
+            check("all is every function of the split, each with the set it comes from",
+                  meta["sets"] == want and sorted(meta["units"]) == sorted(want)
+                  and ran() == {"/s/a": ["rust_f", "rust_g"], "/s/b": ["rust_h", "rust_k"]}, f"{meta['sets']} {ran()}")
+            envs = {e["LSS_CACHE_PATH"]: e["LSS_JOURNAL"] for _, e in calls}
+            check("with --jobs 2 two crates run at the same time, each with its own proof cache and journal",
+                  not both.broken and len(calls) == 2 and len(envs) == 2 and len(set(envs.values())) == 2
+                  and os.path.join(".lss", "bench", "a1", "journal-B.jsonl") in envs.values(), str(envs))
+
+            # the run's events: rust_f of A in one process
+            os.makedirs(".lss/runs", exist_ok=True)
+            now = run._pins()
+            events_file(9, "a1", "/s/a", {"rust_f": "proved_total"}, now)
+            calls.clear()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bench.run("all", "a1", {}, final=True, checker=_Builds(), resume=True)
+            check("--resume runs only the functions with no result, the rest of every crate",
+                  ran() == {"/s/a": ["rust_g"], "/s/b": ["rust_h", "rust_k"]}
+                  and "1 functions finished, 3 to run" in out.getvalue(), f"{ran()} {out.getvalue()}")
+            calls.clear()
+            why = [refused(lambda: bench.run("all", "a1", {"proof": {"rust_hammer": True}}, final=True,
+                                             checker=_Builds(), resume=True)),
+                   refused(lambda: bench.run("all", "a1", {}, final=True, checker=_Builds()))]
+            events_file(10, "a1", "/s/b", {}, {**now, "repo": "0000000"})
+            why.append(refused(lambda: bench.run("all", "a1", {}, final=True, checker=_Builds(), resume=True)))
+            check("a resume with other overrides, a rerun without --resume and a resume on changed code are refused",
+                  not calls and "another set, crates or overrides" in why[0] and "--resume to finish it" in why[1]
+                  and "changed since tag a1 began" in why[2], str(why))
+            os.remove(".lss/runs/run_10.events.jsonl")
+
+            events_file(10, "a1", "/s/a", {"rust_g": "proved_partial"}, now)
+            events_file(11, "a1", "/s/b", {"rust_h": "proved_total", "rust_k": "unknown"}, now)
+            check("a tag's events files are read in run order (run_9 before run_10)",
+                  [os.path.basename(p) for p, _ in bench._tag_events("a1")]
+                  == ["run_9.events.jsonl", "run_10.events.jsonl", "run_11.events.jsonl"])
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                bench.run("all", "a1", {}, final=True, checker=_Builds(), resume=True)
+            check("a resume of a finished run runs nothing", not calls, str(calls))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bench.report("a1")
+            sets = [ln.split(":")[0].strip() for ln in out.getvalue().splitlines() if ln.startswith("  set ")]
+            check("the report of all gives each set's yield apart, and the code the run used",
+                  sets == ["set dev", "set held_back", "set test"]
+                  and f"code: {now['repo']}\n" in out.getvalue(), out.getvalue())
+
+            # crates outside the split: every function with a body, no --final needed
+            calls.clear()
+            why = refused(lambda: bench.run("all", "s0", {}, checker=_Builds(), suite=["/s/a"]))
+            check("--suite refuses a crate of the split, whose test functions would run without --final",
+                  "A is in the split" in why and not calls, why)
+            with contextlib.redirect_stdout(io.StringIO()):
+                bench.run("all", "s1", {}, checker=_Builds(), suite=["/s/c"])
+            with open(".lss/bench/s1/meta.json", encoding="utf-8") as f:
+                meta = json.load(f)
+            check("--suite runs every function of its crates that has a body, as the set suite",
+                  meta["sets"] == {"rust_p@C": "suite", "rust_q@C": "suite"} and ran() == {"/s/c": ["rust_p", "rust_q"]}
+                  and "loop" not in meta["kinds"]["rust_q@C"], f"{meta} {ran()}")
+    finally:
+        os.chdir(old_cwd)
+
+    tmp = tempfile.mkdtemp()
+    open(os.path.join(tmp, "run_3.txt"), "w").close()
+    open(os.path.join(tmp, "run_4.txt"), "w").close()  # made by another run after this one listed the folder
+    with Patch((os, "listdir", lambda d: ["run_3.txt"])):
+        n, fd = run._claim_run_id(tmp)
+    os.close(fd)
+    check("two runs started at once never share a run id: the file is claimed only if absent", n == 5, str(n))
+    pins = run._pins()
+    check("the pins name the repo commit and each Lean project's toolchain",
+          len(pins["repo"].split(" ")[0]) == 40 and all("toolchain" in p for p in pins["projects"].values()), str(pins))
+
+    import events
+    import synth
+    os.chdir(tempfile.mkdtemp())
+    try:
+        events.configure(1, {})
+        proved = {"stmt": "f x ⦃ r => r = x ⦄", "proof": "unfold f; step*", "axioms": ["propext", "Quot.sound"]}
+        synth._verdict(proved, status="proved", method="aeneas:a")
+        synth._verdict({"stmt": "g x ⦃ r => r = x ⦄", "proof": "stale"}, status="unproved", method="")
+        evs = [e for e in _read_events(events.log_path()) if e["kind"] == "verdict"]
+    finally:
+        os.chdir(old_cwd)
+    check("a proved verdict records its proof and the axioms the kernel found; any other verdict neither",
+          evs[0].get("proof") == "unfold f; step*" and evs[0].get("axioms") == ["propext", "Quot.sound"]
+          and "proof" not in evs[1] and "axioms" not in evs[1], str(evs))
+
+
 if static:
     run_static_metrics()
     run_static_results()
     run_static_cancel()
     run_static_callees()
     run_static_bench()
+    run_static_full_run()
 else:
     import lean_server
     run_full_select()
