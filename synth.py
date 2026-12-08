@@ -59,6 +59,11 @@ def get_llm_calls():
     return c
 
 
+# the most characters of one prompt or reply an llm event keeps (the longest prompt in
+# the SymCrypt pilot was about 40,000 characters)
+LOG_CHARS = 60000
+
+
 class LLMClient:
     def __init__(self):
         self.c = anthropic.Anthropic(api_key=_key())
@@ -90,11 +95,14 @@ class LLMClient:
                               "cache_read_input_tokens": cr,
                               "cache_creation_input_tokens": cw}
                 usd = pricing.cost_usd(r.model, usage_dict)
+                self._last_response = r.content[0].text
+                # the prompt and the reply, so a run's events say what the model was shown
+                # and what it wrote (a rejected candidate is read against its prompt)
                 events.emit("llm", model=r.model, method=self._method_ctx,
                             input_tokens=inp, output_tokens=out,
                             cache_read_input_tokens=cr, cache_creation_input_tokens=cw,
-                            usd=usd, wall_s=wall_s, attempt=attempt, ok=True)
-                self._last_response = r.content[0].text
+                            usd=usd, wall_s=wall_s, attempt=attempt, ok=True,
+                            prompt=prompt[:LOG_CHARS], response=self._last_response[:LOG_CHARS])
                 _lean_server.cancel_point()
                 return self._last_response
             except Exception as e:

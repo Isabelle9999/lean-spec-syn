@@ -773,7 +773,41 @@ def run_static_full_run():
           and "proof" not in evs[1] and "axioms" not in evs[1], str(evs))
 
 
+def run_static_llm_log():
+    """an llm event keeps the prompt the model was shown and the reply it wrote."""
+    import tempfile
+    import events
+    import synth
+
+    print("[llm log]")
+
+    class _Reply:
+        model = "claude-sonnet-4-6"
+        content = [type("T", (), {"text": "theorem t : True := sorry"})()]
+        usage = type("U", (), {"input_tokens": 10, "output_tokens": 5})()
+
+    class _Messages:
+        def create(self, **kw):
+            return _Reply()
+
+    llm = synth.LLMClient.__new__(synth.LLMClient)
+    llm.c, llm._method_ctx = type("C", (), {"messages": _Messages()})(), "generate_specs"
+    old = os.getcwd()
+    os.chdir(tempfile.mkdtemp())
+    try:
+        events.configure(1, {})
+        llm._ask("lean 4 function: f" + "x" * (synth.LOG_CHARS + 10))
+        evs = [e for e in _read_events(events.log_path()) if e["kind"] == "llm"]
+    finally:
+        os.chdir(old)
+    check("an llm event holds the prompt and the reply, each cut at LOG_CHARS",
+          len(evs) == 1 and evs[0].get("prompt", "").startswith("lean 4 function: f")
+          and len(evs[0]["prompt"]) == synth.LOG_CHARS and evs[0].get("response") == "theorem t : True := sorry",
+          str({k: str(v)[:40] for k, v in (evs[0] if evs else {}).items()}))
+
+
 if static:
+    run_static_llm_log()
     run_static_metrics()
     run_static_results()
     run_static_cancel()
