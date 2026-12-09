@@ -46,6 +46,10 @@ class _StubChecker:
         import lean
         return lean.ProofResult(proved=False, method="", error="")
 
+    def run_pbt(self, code, stmt):  # an unproved spec's last check: no counterexample
+        import lean
+        return lean.PBTResult(passed=True, counterexample="", message="")
+
 
 def _spec(func):
     # mentions func twice so validate()'s vacuity check (gate 3) skips as relational
@@ -96,6 +100,68 @@ def run_static():
     synth.validate([_spec("f")], "def f (n : Nat) : Nat := n", [], checker,
                    func_name="f", project_dir="/tmp", source="rust-aeneas")
     check("rust unit: aeneas runs before try_proof", checker.calls == ["aeneas"], str(checker.calls))
+
+    # toggle on, rust unit the Aeneas layer cannot prove: the general layers never run
+    class _Fails(_StubChecker):
+        def try_aeneas(self, stmt, func, project_dir, candidate_id=None):
+            self.calls.append("aeneas")
+            return lean.ProofResult(proved=False, method="", error="")
+
+    checker = _Fails()
+    out = synth.validate([_spec("f")], "def f (n : Nat) : Nat := n", [], checker,
+                         func_name="f", project_dir="/tmp", source="rust-aeneas")
+    check("rust unit the Aeneas layer cannot prove: unproved, with no general tactic, hammer or decomposition",
+          checker.calls == ["aeneas"] and out[0]["status"] == "unproved", f"{checker.calls} {out[0]['status']}")
+
+    # a candidate the gate rejects is repaired from the gate's error: twice for Rust,
+    # with the Aeneas vocabulary, once for pure Lean
+    def repairs(source):
+        asked, fails = [], [2]
+
+        class _LLM:
+            def _ask(self, prompt):
+                asked.append(prompt)
+                return "theorem t1 : forall n, f n = f n := sorry"
+
+        def gate_check(*a, **k):
+            fails[0] -= 1
+            ok = fails[0] < 0
+            return [{"gate": "wf", "check": c, "ok": ok, "detail": "" if ok else "Invalid field `size`"}
+                    for c in gate.checks_for(k.get("source", a[-1] if a else None))]
+        old = gate.check_candidate
+        gate.check_candidate = gate_check
+        try:
+            out = synth.validate([_spec("f")], "def f (n : Nat) : Nat := n", [], _StubChecker(), llm=_LLM(),
+                                 func_name="f", project_dir="/tmp", source=source)
+        finally:
+            gate.check_candidate = old
+        return asked, out[0]["status"]
+    rust_asked, rust_status = repairs("rust-aeneas")
+    lean_asked, lean_status = repairs(None)
+    check("a Rust candidate the gate rejects gets two repairs, each shown the gate's error and the Aeneas vocabulary",
+          len(rust_asked) == 2 and all("Invalid field `size`" in p and "AENEAS VALUES" in p for p in rust_asked)
+          and rust_status != "rejected", f"{len(rust_asked)} {rust_status}")
+    import callgraph
+
+    class _DivGraph:
+        crate, names = "C", {"C.loop", "C.rec", "C.plain"}
+
+        def can_diverge(self, n):
+            return n == "C.loop"
+
+        def recursive(self, n):
+            return n == "C.rec"
+    old_fp = callgraph.for_project
+    callgraph.for_project = lambda p: _DivGraph()  # type: ignore[assignment]
+    try:
+        divs = [gate.may_diverge("/c", n) for n in ("loop", "C.rec", "plain")]
+    finally:
+        callgraph.for_project = old_fp
+    check("⦃ ⦄div is allowed for a unit that can diverge or recurses, named with or without its crate",
+          divs == [True, True, False], str(divs))
+    check("a pure Lean candidate gets one repair, without the Aeneas vocabulary",
+          len(lean_asked) == 1 and "AENEAS VALUES" not in lean_asked[0] and lean_status == "rejected",
+          f"{len(lean_asked)} {lean_status}")
 
     # a spec proved later in the pass gives an earlier one of the same function
     class _Later(_StubChecker):
@@ -182,6 +248,25 @@ def run_full():
     def run(label, extra, timeout=90):
         r = server.check(base + extra, timeout=timeout)
         return r
+
+    # the shapes SymCrypt's mont_mul leaves: a masked value times a constant, with the
+    # mask in the goal or, as step* leaves it, in an assumption on values; and a
+    # product of two bounded values
+    r = run("masks and products", """
+theorem t_mask (i : Aeneas.Std.U32) (inv : Aeneas.Std.U32) (h : inv = i &&& 65535#u32) :
+    inv.val * 3329 ≤ Aeneas.Std.U32.max := by
+  subst h; scalar_tac
+
+theorem t_mask_hyp (i : Aeneas.Std.U32) (inv : Aeneas.Std.U32) (h : inv.val = i.val &&& 65535) :
+    inv.val * 3329 ≤ Aeneas.Std.U32.max := by
+  scalar_tac
+
+theorem t_product (a b : Aeneas.Std.U32) (ha : a.val < 3329) (hb : b.val ≤ 65535) :
+    a.val * b.val ≤ Aeneas.Std.U32.max := by
+  scalar_tac +nonLin
+""")
+    check("a masked value's bound reaches scalar_tac, and +nonLin bounds a product of two bounded values",
+          r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or "")), ((r.stdout or "") + (r.stderr or ""))[:400])
 
     for label, stmt in (("equation", SWAP_EQ), ("exists", SWAP_EX), ("exists-true", SWAP_EX_TRUE),
                         ("forall-arrow", SWAP_FORALL)):
@@ -717,9 +802,11 @@ def run_static_last_round():
 
         def _ask(self, prompt):
             return ""
-    old = (synth.validate, strategies.generate_failure_freedom)
+    import gate
+    old = (synth.validate, strategies.generate_failure_freedom, gate.may_diverge)
     synth.validate = lambda specs, *a, **k: [dict(x, status="unproved") for x in specs]  # type: ignore[assignment]
     strategies.generate_failure_freedom = lambda *a, **k: []  # type: ignore[assignment]
+    gate.may_diverge = lambda *a: False  # type: ignore[assignment]  # no crate under /p
     try:
         results = {}
         for source in ("rust-aeneas", None):
@@ -728,7 +815,7 @@ def run_static_last_round():
                              func_source="def f (x : Std.U32) : Result Std.U32 := ok x", source=source, project_dir="/p")
             results[source] = llm
     finally:
-        synth.validate, strategies.generate_failure_freedom = old
+        synth.validate, strategies.generate_failure_freedom, gate.may_diverge = old
     rust = results["rust-aeneas"]
     check("on the Rust track the last round asks through the spec prompt, with its Hoare-triple rules",
           any("Hoare triple on its own call" in f and "about f itself" in f for f in rust.focus) and not rust.raw,

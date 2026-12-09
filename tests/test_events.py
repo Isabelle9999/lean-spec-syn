@@ -51,9 +51,9 @@ def test_cost_usd_known():
     # c: cost_usd on fixed usage equals hand-computed value
     usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000,
              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
-    # input: 1M * $3/M = $3.00; output: 1M * $15/M = $15.00; total = $18.00
-    got = pricing.cost_usd("claude-sonnet-4-6", usage)
-    expected = 18.00
+    # input: 1M * $4/M = $4.00; output: 1M * $20/M = $20.00; total = $24.00
+    got = pricing.cost_usd("claude-opus-5-5", usage)
+    expected = 24.00
     assert abs(got - expected) < 1e-9, f"expected {expected}, got {got}"
     print("c: cost_usd known model ok")
 

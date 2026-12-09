@@ -360,7 +360,7 @@ def results(tag, runs_dir=os.path.join(".lss", "runs")):
     with open(os.path.join(".lss", "bench", tag, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
     rows = {u: {"status": "unknown", "reason": "no result", "usd": 0.0, "input": 0, "output": 0,
-                "lean_s": 0.0, "seconds": 0.0, "proved": 0, "generated": 0} for u in meta["units"]}
+                "lean_s": 0.0, "seconds": 0.0, "proved": 0, "generated": 0, "result_spec": None} for u in meta["units"]}
     callees = set(meta.get("callees", []))
     meta["pins"] = []
     for _, evs in _tag_events(tag, runs_dir):  # a resumed run has several files, in run order
@@ -380,6 +380,16 @@ def results(tag, runs_dir=os.path.join(".lss", "runs")):
                 r["output"] += e.get("output_tokens", 0)
             elif e["kind"] == "lean":
                 r["lean_s"] += e.get("elapsed", 0.0)
+            elif e["kind"] == "verdict" and e.get("status") == "proved":
+                # True once a proved spec rules out a wrong result on the inputs at large;
+                # "narrow" while those that do hold only on few of the sampled inputs (a
+                # loop's empty range); False while every one checked accepts every wrong
+                # output tried; None if none could be checked
+                got = e.get("rules_out_wrong")
+                got = "narrow" if got and e.get("narrow") else got
+                rank = {None: 0, False: 1, "narrow": 2, True: 3}
+                if got is not None and rank[got] > rank[r["result_spec"]]:
+                    r["result_spec"] = got
             elif e["kind"] == "unit_result":
                 r.update({k: e[k] for k in ("status", "seconds") if k in e})
                 r.update({k: e.get(k, 0) for k in ("proved", "generated")})
@@ -406,6 +416,11 @@ def report(tag):
     lt, ht = wilson(kt, n)
     print(f"yield: {k} of {n} functions have a kernel-proved spec ({k / n if n else 0:.0%}, 95% CI {lo:.0%}-{hi:.0%})")
     print(f"total correctness: {kt} of {n} ({lt:.0%}-{ht:.0%})")
+    about = [r["result_spec"] for r in rows.values()]
+    print(f"a proved spec that rules out a wrong result: {about.count(True)} of {n}; only on a narrow set of "
+          f"inputs: {about.count('narrow')}; proved specs that only say the call succeeds: {about.count(False)}; "
+          f"not checked: "
+          f"{sum(1 for r in rows.values() if r['result_spec'] is None and r['status'].startswith('proved'))}")
     print("status counts: " + ", ".join(f"{s}={statuses.count(s)}" for s in sorted(set(statuses))))
     usd = sum(r["usd"] for r in rows.values())
     print(f"cost: ${usd:.2f} total, ${usd / max(1, len(rows)):.2f} per function; "

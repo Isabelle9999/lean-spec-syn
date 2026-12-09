@@ -59,6 +59,52 @@ def get_llm_calls():
     return c
 
 
+# what a Rust unit's prompt asks for. on the SymCrypt pilot the general categories (base
+# case, size, idempotence...) gave the specs that were proved, while the result of the
+# function was rarely stated: a loop's only proved specs were its empty case
+RUST_TASK = (
+    "WRITE 8-12 THEOREMS, in this order:\n"
+    "1. what the function computes on every input it accepts: its result as a function of its\n"
+    "   inputs (r.val = (a.val + b.val) % 3329). a caller is proved through such a theorem.\n"
+    "   for a loop, what the whole loop has done when it ends: its state after running from\n"
+    "   iter.start to iter.end, as a function of its state before (elements before iter.start\n"
+    "   unchanged, each one from iter.start on updated as the body updates it)\n"
+    "2. what a caller needs besides: bounds on the result, lengths kept, which inputs it succeeds on\n"
+    "3. an input the function treats differently, only where it does\n"
+    "never write a theorem any function meets (r = r, a bound its type already gives such as\n"
+    "r.val < 2^32 for a U32); a postcondition True says only that the call succeeds, so write\n"
+    "one only to state which inputs it succeeds on\n\n"
+)
+# the Aeneas library's values, as the pinned revision defines them (Std/Array/Array.lean,
+# Std/Slice.lean, Std/Vec.lean, Std/Scalar/Core.lean, Bitwise.lean, Rotate.lean). on the
+# pilot, 61 candidates were rejected for writing them otherwise (.size, .get, .getD,
+# [i]'(by omega), x.0, rotl64)
+RUST_VALUES = (
+    "AENEAS VALUES:\n"
+    "- an array `Array T n` is a list of length n: `a.val` the list, `a.length` its length,\n"
+    "  `a[i]!` its element i (i a Nat or a Usize); there is no .size, .get, .getD or a[i]'proof\n"
+    "- a slice `Slice T` and a vector `alloc.vec.Vec T`: `s.val`, `s.length` (a Nat),\n"
+    "  `s.len` (a Usize), `s[i]!`\n"
+    "- a scalar `x : Std.U32`: `x.val` its value (a Nat; an Int for a signed type), `x.bv` its bits\n"
+    "- `x &&& y`, `x ||| y`, `x ^^^ y`, `~~~x` of scalars of one type are scalars, usable in a\n"
+    "  postcondition; `x + y`, `x * y`, `x <<< n`, `x >>> n` can fail, so state those on\n"
+    "  values (x.val + y.val, x.val * 2^n % 2^64); `core.num.U64.rotate_left x n` rotates\n"
+    "- a field is named as the type's definition above names it (Lean has no `x.0`)\n"
+    "- a theorem names no crate function but the one under test, called once on its own\n"
+    "  variables; a crate constant that is a value (Q) may appear\n"
+)
+# the model every spec is asked of, and what each call may write. Claude Opus 5.5 always
+# thinks first (adaptive, default effort medium) and its thinking counts against
+# max_tokens, so the 4,096 that held a reply of about 1,000 tokens leaves it too little
+# ("leave room in max_tokens for the thinking": platform.claude.com, What's new in
+# Claude Opus 5.5); a reply cut short is recorded (stop_reason max_tokens)
+MODEL = "claude-opus-5-5"
+MAX_TOKENS = 16000
+# the most characters of one prompt or reply an llm event keeps (the longest prompt in
+# the SymCrypt pilot was about 40,000 characters)
+LOG_CHARS = 60000
+
+
 class LLMClient:
     def __init__(self):
         self.c = anthropic.Anthropic(api_key=_key())
@@ -76,8 +122,8 @@ class LLMClient:
             _lean_server.cancel_point()  # Cancelled is a BaseException: the retry below lets it through
             try:
                 r = self.c.messages.create(
-                    model="claude-sonnet-4-6",
-                    max_tokens=4096,
+                    model=MODEL,
+                    max_tokens=MAX_TOKENS,
                     messages=[{"role": "user", "content": prompt}]
                 )
                 wall_s = time.time() - t0
@@ -89,16 +135,20 @@ class LLMClient:
                 usage_dict = {"input_tokens": inp, "output_tokens": out,
                               "cache_read_input_tokens": cr,
                               "cache_creation_input_tokens": cw}
-                usd = pricing.cost_usd(r.model, usage_dict)
-                events.emit("llm", model=r.model, method=self._method_ctx,
-                            input_tokens=inp, output_tokens=out,
+                usd = pricing.cost_usd(MODEL, usage_dict)  # priced as asked; r.model is what served it
+                # the reply's text blocks, by type: a reply can open with thinking blocks
+                self._last_response = "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
+                # the prompt and the reply, so a run's events say what the model was shown
+                # and what it wrote (a rejected candidate is read against its prompt)
+                events.emit("llm", model=MODEL, served=r.model, stop_reason=getattr(r, "stop_reason", None),
+                            method=self._method_ctx, input_tokens=inp, output_tokens=out,
                             cache_read_input_tokens=cr, cache_creation_input_tokens=cw,
-                            usd=usd, wall_s=wall_s, attempt=attempt, ok=True)
-                self._last_response = r.content[0].text
+                            usd=usd, wall_s=wall_s, attempt=attempt, ok=True,
+                            prompt=prompt[:LOG_CHARS], response=self._last_response[:LOG_CHARS])
                 _lean_server.cancel_point()
                 return self._last_response
             except Exception as e:
-                events.emit("llm", model="claude-sonnet-4-6", method=self._method_ctx,
+                events.emit("llm", model=MODEL, method=self._method_ctx,
                             ok=False, error_class=type(e).__name__, attempt=attempt,
                             wall_s=time.time() - t0)
                 if attempt < 2:
@@ -122,7 +172,10 @@ class LLMClient:
                 err = str(e)
         return None
 
-    def generate_specs(self, lean_code, type_templates, func_name=None, postcond_defs=None, func_source=None, focus=""):
+    def generate_specs(self, lean_code, type_templates, func_name=None, postcond_defs=None, func_source=None, focus="",
+                       rust=False, may_diverge=False):
+        """rust: a unit Aeneas translated (its own task and vocabulary, no Mathlib examples);
+        may_diverge: it loops or recurses, so a ⦃ ⦄div theorem is allowed (gate.may_diverge)."""
         self._method_ctx = "generate_specs"
         fn = func_name or _func_name(lean_code)
         sig_ctx = ""
@@ -180,7 +233,7 @@ class LLMClient:
             + sig_ctx
             + type_hints
         )
-        mathlib_examples = self._retrieve_mathlib_examples(func_source or lean_code, fn)
+        mathlib_examples = [] if rust else self._retrieve_mathlib_examples(func_source or lean_code, fn)
         if mathlib_examples:
             prompt += "\nSimilar Mathlib theorems (follow this style and naming convention):\n"
             prompt += "\n".join(mathlib_examples) + "\n"
@@ -190,9 +243,8 @@ class LLMClient:
             prompt += "\nProved specs from similar functions (adapt these patterns):\n"
             prompt += "\n".join(similar_specs) + "\n"
             prompt += "Write analogous specs for the current function.\n\n"
-        prompt += (
-            "FORMAT: theorem name : statement := sorry\n"
-            "Return only a ```lean code block.\n\n"
+        prompt += "FORMAT: theorem name : statement := sorry\nReturn only a ```lean code block.\n\n"
+        prompt += RUST_TASK if rust else (
             "RULES:\n"
             "- every theorem MUST use ∀ (forall) quantifiers over ALL function arguments\n"
             "- write ONE property per theorem — do not combine multiple claims\n"
@@ -250,10 +302,11 @@ class LLMClient:
                 "      | .Nil => []\n"
                 "    theorem nth_spec : ∀ {T : Type} (l : <Crate>.List T) (i : Std.U32), i.val < (toList l).length →\n"
                 "      nth l i ⦃ r => (toList l)[i.val]? = some r ⦄ := sorry\n"
-                "- if (and only if) this function loops or recurses, you may instead write\n"
-                "  f args ⦃ r => P r ⦄div: the call never fails, and returns `r` with `P r` or runs\n"
-                "  forever; never use ⦃ ⦄div on a function that always terminates\n"
-                "CORRECT EXAMPLES:\n"
+                + ("- this function loops or recurses, so you may instead write\n"
+                   "  f args ⦃ r => P r ⦄div: the call never fails, and returns `r` with `P r` or runs\n"
+                   "  forever\n" if may_diverge else "")
+                + (RUST_VALUES if rust else "")
+                + "CORRECT EXAMPLES:\n"
                 "  theorem swap_correct : forall (p : records.Pair), records.swap p ⦃ r => r.first = p.second ∧ r.second = p.first ⦄ := sorry\n"
                 "  theorem head_or_spec (xs : lists.List) (d : Std.U32) : lists.head_or xs d ⦃ r => r = match xs with | .Nil => d | .Cons x _ => x ⦄ := sorry\n"
                 "  theorem swap_ordered (p : records.Pair) (h : p.first.val ≤ p.second.val) : records.swap p ⦃ r => r.second.val ≤ r.first.val ⦄ := sorry\n"
@@ -1359,7 +1412,9 @@ def _verdict(spec, **fields):
     what makes it a proof) and the proof's tactic, when the layer that proved it gives
     one, so the result can be audited and replayed from the events alone."""
     if fields.get("status") == "proved":
-        fields = {"axioms": spec.get("axioms", []), "proof": spec.get("proof", ""), **fields}
+        fields = {"axioms": spec.get("axioms", []), "proof": spec.get("proof", ""),
+                  "rules_out_wrong": (spec.get("bounded") or {}).get("rules_out_wrong"),
+                  "narrow": (spec.get("bounded") or {}).get("warning") == "narrow", **fields}
     events.emit("verdict", stmt=spec["stmt"], **fields)
 
 
@@ -1575,8 +1630,11 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                     # repair can fix it. fail loudly instead of burning a retry.
                     detail = next((v["detail"] for v in verdicts if not v.get("ok")), "")
                     raise RuntimeError(f"well-formedness gate environment unavailable: {detail}")
-                if not ok and llm and spec.get("_g1_retries", 0) < 1:
-                    spec["_g1_retries"] = 1
+                # a Rust candidate gets two repairs, each from the error the last one left
+                # (self-repair with compiler feedback gains little after the second round:
+                # Chen et al. 2023, "Teaching Large Language Models to Self-Debug")
+                while not ok and llm and spec.get("_g1_retries", 0) < (2 if _gate.is_rust(source) else 1):
+                    spec["_g1_retries"] = spec.get("_g1_retries", 0) + 1
                     bad_check = _gate.failing_check(verdicts)
                     detail = next((v["detail"] for v in verdicts if not v.get("ok")), "")
                     fix_prompt = (
@@ -1589,11 +1647,13 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                         f"- wrong argument count: check the function signature\n"
                         f"- undefined name: use the exact names from the function definition\n"
                         f"- type mismatch: match the exact types in the function signature\n"
-                        f"- missing precondition parameter: include (h : f_precond args) if the function has one\n"
-                        f"- conclusion_shape: the conclusion must apply the function to its own distinct bound variables, exactly once\n"
+                        + ("" if _gate.is_rust(source) else
+                           "- missing precondition parameter: include (h : f_precond args) if the function has one\n")
+                        + f"- conclusion_shape: the conclusion must apply the function to its own distinct bound variables, exactly once\n"
                         f"- vocabulary: the postcondition may not name the unit itself or any other crate function outside the call\n"
                         f"- decidable: use a decidable postcondition (avoid unbounded quantifiers)\n\n"
-                        f"Return ONLY the fixed theorem line: theorem name : fixed_statement := sorry"
+                        + (RUST_VALUES + "\n" if _gate.is_rust(source) else "")
+                        + f"Return ONLY the fixed theorem line: theorem name : fixed_statement := sorry"
                     )
                     fixed = llm._ask(fix_prompt)
                     if fixed:
@@ -1679,6 +1739,14 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                             print(f"  [g4] {spec['name']}: proved (aeneas) by {pr0.method}")
                         _verdict(spec, status="proved", method=pr0.method)
                         continue
+                    # the general layers below are built for pure Lean code: on the SymCrypt
+                    # pilot they proved 1 of 169 Rust specs in 1,312 Lean calls (3,000 s),
+                    # the Aeneas layer the other 168, so a Rust spec stops here
+                    if verbose:
+                        print(f"  [g4] {spec['name']}: the Aeneas layer failed, unproved")
+                    spec["status"] = "unproved"
+                    _verdict(spec, status="unproved", method="")
+                    continue
 
                 # gate 4: three-layer proof search
                 # layer 1: mathlib tactic portfolio
@@ -1972,6 +2040,8 @@ def _admit_with_proof(gwp, specs, lean_code, fn, lean_checker, project_dir, sour
 def synthesize(lean_code, test_inputs, templates, llm, lean_checker,
                use_obligations=False, func_name=None, verbose=False, debug_dir=None, postcond_defs=None, project_dir=None, func_source=None, source=None):
     fn = func_name or _func_name(lean_code)
+    rust = _gate.is_rust(source)
+    rust_kw = {"rust": rust, "may_diverge": rust and bool(project_dir and fn) and _gate.may_diverge(project_dir, fn)}
     with events.context(func=fn, stage="generate"):
         if not templates:
             templates = auto_templates(lean_code)
@@ -2007,7 +2077,8 @@ def synthesize(lean_code, test_inputs, templates, llm, lean_checker,
                         print(f"  [gen] behavior-first produced {len(behavior_specs)} candidates (hard function)")
             if verbose:
                 print("  [gen] running strategy: direct")
-            specs = llm.generate_specs(lean_code, templates, func_name=func_name, postcond_defs=postcond_defs, func_source=func_source)
+            specs = llm.generate_specs(lean_code, templates, func_name=func_name, postcond_defs=postcond_defs,
+                                       func_source=func_source, **rust_kw)
             if behavior_specs:
                 specs.extend(behavior_specs)
             if verbose:
@@ -2163,7 +2234,7 @@ def synthesize(lean_code, test_inputs, templates, llm, lean_checker,
         if proved_count < 3 and _gate.is_rust(source):
             # the Rust track keeps its spec rules (Hoare triples on the unit's own call):
             # a free-form prompt here gave specs about constructors that the gate rejects
-            round3 = llm.generate_specs(lean_code, templates, func_name=func_name, func_source=func_source, focus=(
+            round3 = llm.generate_specs(lean_code, templates, func_name=func_name, func_source=func_source, **rust_kw, focus=(
                 f"THIS ROUND: write 5 simple theorems about {fn} itself, each a Hoare triple on its own call: "
                 "base cases, bounds on its result, what it leaves unchanged."))
             if round3:

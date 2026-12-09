@@ -8,6 +8,21 @@
 -- so an open here would make a crate type named e.g. State or Config ambiguous
 -- with Lean's own. each declaration opens only what it needs, scoped to itself.
 
+-- a mask bounds what it masks: x &&& y is at most x and at most y (Nat.and_le_right).
+-- stated on Nat, not on UScalar: scalar_tac's first simp turns (x &&& y).val into
+-- x.val &&& y.val (UScalar.val_and is a scalar_tac_simps lemma) before it saturates,
+-- so a rule whose pattern is a UScalar &&& never fires. Aeneas states its own
+-- saturation rules on Nat for the same reason (mod_lt on x % y, lt_mul_lt_le on x * y,
+-- Tactic/Solver/ScalarTac/Lemmas.lean). a masked value's bound then reaches an
+-- overflow check: SymCrypt's mont_mul takes `inv = i2 &&& RMASK` (RMASK = 65535) into
+-- `inv * Q`, and every attempt on the pilot stopped at `↑inv * ↑Q ≤ U32.max`
+@[scalar_tac x &&& y]
+theorem lss_and_le_right (x y : Nat) : x &&& y ≤ y := Nat.and_le_right
+
+@[scalar_tac x &&& y]
+theorem lss_and_le_left (x y : Nat) : x &&& y ≤ x := by
+  rw [Nat.land_comm]; exact Nat.and_le_right
+
 -- spec m (· = e) -> m = ok e : turns an equation goal into spec form for lss_spec_form.
 theorem lss_spec_eq {a} {m : Aeneas.Std.Result a} {e : a}
     (h : Aeneas.Std.WP.spec m (· = e)) : m = Aeneas.Std.Result.ok e := by

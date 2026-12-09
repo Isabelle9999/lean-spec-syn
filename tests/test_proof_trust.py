@@ -262,6 +262,7 @@ def run_static():
     class _G:
         crate_text = "import Aeneas\n-- crate\n"
         crate = "Crate"
+        names: set = set()
 
     fake = _FakeServer()
     orig_for = callgraph.for_project
@@ -297,6 +298,9 @@ class _FakeGraph:
 
     def callees_outside_scc(self, unit):
         return {"C.top": ["C.leaf", "C.swap"], "C.rec": ["C.swap"]}.get(unit, [])
+
+    def is_constant(self, unit):
+        return False
 
     def recursive(self, unit):
         return unit == "C.rec"

@@ -1065,6 +1065,10 @@ def _verdict(lean, stmt, unit, project_dir, seed):
         checked = True
     elif fit and not checked:
         verdict["warning"] = verdict["warning"] or "vacuity_unchecked"
+    # whether the postcondition rules out a wrong result: the report counts a function whose
+    # proved specs all accept every wrong output tried (r.val = r.val, a bound the type
+    # gives, True) apart, since such a spec says only that the call succeeds
+    verdict["rules_out_wrong"] = rejects if checked else None
     if checked and not rejects and not claims_success:
         verdict.update(status="vacuous",
                        feedback="The statement holds for every output tried, including wrong ones, "

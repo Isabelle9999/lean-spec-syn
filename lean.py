@@ -248,13 +248,45 @@ HAMMER = "hammer { disableGrind := true }"
 # the closers after step*, in Aeneas's tutorial order (tests/lean/Tutorial/Solutions.lean:
 # `step*; simp; simp_lists [*]`, or `step*; agrind`); agrind and grind close the list
 # goals a shifted index leaves (`(x :: l)[i] = y` from `l[i - 1]? = some y`)
+# `scalar_tac +nonLin` for a product of two bounded values (`a * b_mont ≤ U32.max` with
+# a < Q and b_mont ≤ RMASK in mont_mul; Aeneas ScalarTac/Tests.lean), which omega cannot
 AENEAS_CLOSE = ("all_goals (try simp)\n  all_goals (try simp_lists [*])\n  "
-                "all_goals first | (simp_all; done) | (simp_all <;> scalar_tac; done) | (agrind; done) | grind")
+                "all_goals first | (simp_all; done) | (simp_all <;> scalar_tac; done) | (scalar_tac +nonLin; done) "
+                "| (agrind; done) | grind")
 # a step* left at a branch splits it and steps on, twice (an `if` inside a do block)
 AENEAS_SPLIT = "\n  all_goals (try split)\n  all_goals (try step*)" * 2
-# the crate's constants unfolded: Aeneas tags every global @[global_simps] (Std/Global.lean),
-# a computed one (`SIZEOF_X : Result Usize := 2#usize * 32#usize`) included
-AENEAS_GLOBALS = "\n  try simp only [global_simps] at *"
+# a crate constant that is a scalar value (`def mlkem.ntt.Q : Std.U32 := 3329#u32`), as
+# Aeneas writes it (irreducible): its type, then its literal
+_SCALAR_CONST = re.compile(r"\bdef\s+([\w.]+)\s*:\s*Std\.[UI](?:8|16|32|64|128|size)\s*:=\s*(-?\d+)#[ui]\w+\s*$")
+
+
+def constant_val_lemmas(g):
+    """each scalar constant's value as a lemma the solvers use, as Aeneas's own guidance
+    registers one (documentation/skills/aeneas-tactics-quickref: "pure Rust global/const
+    definitions should be marked @[simp, scalar_tac_simps, agrind =, grind =]", so step*
+    discharges the bounds a constant takes part in; SymCrypt's MLWE_POLYNOMIAL_COEFFICIENTS_val,
+    Properties/MLKEM/Basic/Params.lean). kernel-checked like any theorem. it replaces
+    `simp only [global_simps] at *`, which unfolds every global of the crate (its 256-entry
+    tables too) and hit Lean's recursion limit in 54 of the SymCrypt pilot's attempts: a
+    limit `try` does not catch, so the whole attempt failed."""
+    out = []
+    for n in sorted(g.names):
+        m = g.is_constant(n) and _SCALAR_CONST.search(" ".join((g.def_text(n) or "").split()))
+        if m:
+            out.append(f"@[simp, scalar_tac_simps, agrind =, grind =] theorem lss_val_{len(out)} : "
+                       f"{n}.val = {m.group(2)} := by unfold {n}; rfl")
+    return "\n".join(out)
+
+
+def unfold_constants(g, names):
+    """`try simp only [...] at *` for the crate constants that are neither a scalar (its
+    value lemma serves) nor an array (a table), among those `names` mention: a struct
+    value such as INTERNAL_PARAMS_MLKEM512, whose fields a caller's spec reads."""
+    texts = " ".join(g.def_text(n) or "" for n in names)
+    picked = [c for c in sorted(g.names) if g.is_constant(c) and re.search(rf"(?<![\w.]){re.escape(c.split('.', 1)[-1])}(?![\w.])", texts)
+              and not _SCALAR_CONST.search(" ".join((g.def_text(c) or "").split()))
+              and not re.search(r":\s*(?:Aeneas\.)?(?:Std\.)?Array\b", g.def_text(c) or "")]
+    return f"\n  try simp only [{', '.join(picked)}] at *" if picked else ""
 # an equality of two scalars stated on their values (Aeneas Std/Scalar/Core.lean eq_equiv):
 # grind takes `r = a` bit by bit (U32.bv_eq_imp_eq is a grind ext lemma) and fails where
 # `r.val = a.val` closes
@@ -435,7 +467,11 @@ def _aeneas_layer_text():
     return _aeneas_layer_cache
 
 
-_TYPE_DECL = re.compile(r"^(?:@\[[^\]\n]*\]\s*)?(?:structure|inductive)\s+([\w.]+)", re.MULTILINE)
+# a crate type: a structure or inductive, or an alias Aeneas writes as `@[reducible] def T
+# (binders) := ...` with no type after the name (SymCrypt's `def sha3.keccak4x.Lane4 :=
+# Array Std.U64 4#usize`; a trait instance's `@[reducible] def X : Clone T := ...` is not one)
+_TYPE_DECL = re.compile(r"^(?:@\[[^\]\n]*\]\s*)?(?:structure|inductive)\s+([\w.]+)"
+                        r"|^@\[reducible\]\s*def\s+([\w.]+)(?:\s|\([^()]*\))*:=", re.MULTILINE)
 
 
 def _types_named(crate_text, text):
@@ -444,7 +480,7 @@ def _types_named(crate_text, text):
     blocks = {}
     for m in _TYPE_DECL.finditer(crate_text):
         end = crate_text.find("\n\n", m.end())
-        blocks[m.group(1)] = crate_text[m.start():end if end >= 0 else len(crate_text)].strip()
+        blocks[m.group(1) or m.group(2)] = crate_text[m.start():end if end >= 0 else len(crate_text)].strip()
     seen, grew = set(), True
     while grew:
         grew = False
@@ -766,7 +802,8 @@ class LeanChecker:
             # inside the crate's namespace, not after `open`: a name the crate defines
             # (its List, Ord, max) is then the crate's, as in its own code, where `open`
             # left it ambiguous with Lean's and the statement did not elaborate
-            r = server.check(f"namespace {g.crate}\n" + selector, timeout=120, env=r0.new_env)
+            env = self._add_val_lemmas(server, g, r0.new_env)
+            r = server.check(f"namespace {g.crate}\n" + selector, timeout=120, env=env)
         elapsed = time.time() - t0
         print(f"  aeneas env build: {project_dir} {elapsed:.1f}s")
         self.lean_calls += 1
@@ -786,6 +823,25 @@ class LeanChecker:
                  "restarts": server.stats()["restarts"], "ok": ok, "error": combined[:300]}
         self._aeneas_env[project_dir] = state
         return state
+
+    def _add_val_lemmas(self, server, g, env):
+        """the env with the crate's constant value lemmas (constant_val_lemmas), sent
+        together; if that fails, one at a time, keeping each that checks, so one lemma
+        Lean rejects costs only itself (and is printed), never the crate's env."""
+        lemmas = [ln for ln in constant_val_lemmas(g).splitlines() if ln.strip()]
+        if not lemmas:
+            return env
+        r = server.check("\n".join(lemmas), timeout=120, env=env)
+        if r.rc == 0 and r.new_env is not None and not _errors((r.stdout or "") + (r.stderr or "")):
+            return r.new_env
+        for ln in lemmas:
+            r = server.check(ln, timeout=60, env=env)
+            errs = _errors((r.stdout or "") + (r.stderr or ""))
+            if r.rc == 0 and r.new_env is not None and not errs:
+                env = r.new_env
+            else:
+                print(f"  constant value lemma left out: {ln[ln.find(' theorem ') + 9:][:120]}: {(errs or ['?'])[0][:120]}")
+        return env
 
     def _aeneas_env_for(self, project_dir):
         """the crate's current env, rebuilding (and replaying admitted specs, in
@@ -959,7 +1015,7 @@ class LeanChecker:
             # (a helper is a simp lemma), then simp_lists [*], then the closers
             ("p", f"{start}\n  step*\n  {AENEAS_CLOSE}"),
             # the crate's constants unfolded, branches split, equalities on values
-            ("q", f"{start}{AENEAS_GLOBALS}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"),
+            ("q", f"{start}{unfold_constants(g, [unit])}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"),
         ]
         # callees opened with the function (those with code, not recursive, not a loop):
         # u those with no spec to step through, v also those with one, for a spec that does
@@ -977,7 +1033,8 @@ class LeanChecker:
         for label, callees in (("u", no_spec), ("v", openable)):
             if (callees or enums) and (label == "u" or callees != no_spec):
                 attempts.append((label, f"lss_spec_form\n  try subst_vars\n  unfold {' '.join([func_name, *callees])}"
-                                        f"{cases}{AENEAS_GLOBALS}\n  all_goals (try step*){AENEAS_SPLIT}{AENEAS_VALUES}"
+                                        f"{cases}{unfold_constants(g, [unit, *callees])}\n  all_goals (try step*)"
+                                        f"{AENEAS_SPLIT}{AENEAS_VALUES}"
                                         f"\n  {AENEAS_CLOSE}"))
         if f"{unit}.body" in g.names:
             # a loop (Aeneas's `loop` combinator, never recursive itself) opened once: what
@@ -1064,7 +1121,8 @@ class LeanChecker:
         unit = func_name if func_name in g.names else f"{g.crate}.{func_name}"
         if not state["ok"] or unit not in state["active"]:
             return ProofResult(proved=False, method="", error="no proved spec of the function to start from")
-        tactic = f"lss_spec_form\n  try subst_vars{AENEAS_GLOBALS}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}\n  {AENEAS_CLOSE}"
+        tactic = (f"lss_spec_form\n  try subst_vars{unfold_constants(g, [unit])}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}"
+                  f"\n  {AENEAS_CLOSE}")
         heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
         server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
         r = server.check(proof_check_call(f"theorem _aeneas_o : {candidate_stmt} := by\n  {tactic}", "_aeneas_o",

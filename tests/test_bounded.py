@@ -475,6 +475,15 @@ def run_static_check():
     got = _check(fn_out)
     check("one whose wrong outputs cannot be tried (a function in the result) passes, saying so",
           got["status"] == "pass" and got["warning"] == "vacuity_unchecked", str(got))
+    # a hypothesis filters inputs, so the statement claims success and is never vacuous
+    filtered = lambda r: _ok(r[0]) if r[0] % 2 else {"outcome": "discard"}  # noqa: E731
+    says = _check(FakeLean(filtered, post_outcome=lambda row, o: "violates"))
+    only_ok = _check(FakeLean(filtered, post_outcome=lambda row, o: "holds"))
+    check("a pass records whether the postcondition rules out a wrong result, so a spec that only says the call "
+          "succeeds is counted apart",
+          says["status"] == only_ok["status"] == "pass" and says.get("rules_out_wrong") is True
+          and only_ok.get("rules_out_wrong") is False and got.get("rules_out_wrong") is None,
+          f"{says} {only_ok}")
     lanes = ["array", ["int", "Std.U16"], {"binder": "N"}]
     seen = []
     const_n = FakeLean(lambda r: {"outcome": "holds", "value": json.dumps([str(x) for x in r[1]])},
