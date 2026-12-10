@@ -194,6 +194,20 @@ def run_static_results():
             check("a timeout still ends with one unit_result, status unknown",
                   len(res) == 1 and res[0]["status"] == "unknown" and res[0]["reason"] == "timeout", str(res))
 
+            def proves_then_slows(*a, **k):  # two specs decided, one proved (it was unproved first), then slow
+                for st in ("unproved", "proved"):
+                    events.emit("verdict", stmt="f x ⦃ r => r = x ⦄", status=st)
+                events.emit("verdict", stmt="f x ⦃ r => r = 0 ⦄", status="unproved")
+                time.sleep(3)
+            run.synthesize = proves_then_slows
+            with contextlib.redirect_stdout(io.StringIO()):
+                run.run_bench(dict(bm, name="b2p"), argparse.Namespace(**{**vars(args), "timeout": 1}), None, None)
+            res = [e for e in _read_events(path) if e["kind"] == "unit_result" and e["unit"] == "b2p"]
+            check("a function that runs out of time keeps the specs it proved before: its unit_result counts each "
+                  "spec's last verdict, so a proved one makes it proved",
+                  len(res) == 1 and res[0]["status"] == "proved_total" and res[0]["reason"] == "timeout"
+                  and (res[0]["generated"], res[0]["proved"], res[0]["unproved"]) == (2, 1, 1), str(res))
+
             def boom(*a, **k):
                 raise ValueError("x")
             run.synthesize = boom

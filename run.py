@@ -15,7 +15,7 @@ import lean_server as _lean_server
 from synth import LLMClient, synthesize, _func_name, get_llm_calls
 import events
 from benchmarks import BENCHMARKS
-from metrics import functional_correctness, spec_coverage, generate_report, save_report, summary_table, yield_counts
+from metrics import functional_correctness, spec_coverage, generate_report, save_report, summary_table, unit_status, yield_counts
 from incremental import (
     lean_version, code_version, load_hashes, save_hashes, kept_hashes,
     compute_current_hashes, affected_benches,
@@ -113,7 +113,8 @@ def _with_timeout(fn, timeout):
 def run_bench(bm, args, llm, checker, project_dir=None, func_source=None):
     """one function. every LLM and Lean call it makes is logged with unit=<bench name>, and it ends with
     one unit_result event: the status, the spec counts and the wall seconds, also
-    after a timeout or a crash (status unknown, with the reason). a crate env that
+    after a timeout (with what it proved by then) or a crash (status unknown, with
+    the reason). a crate env that
     cannot be built on this machine now (CrateEnvUnavailable) ends the process
     instead, with no unit_result, so --resume runs the function again."""
     t0 = time.time()
@@ -136,7 +137,12 @@ def run_bench(bm, args, llm, checker, project_dir=None, func_source=None):
                         seconds=time.time() - t0)
             raise
         if report is None:
-            events.emit("unit_result", status="unknown", reason="timeout", seconds=time.time() - t0)
+            # a timed-out function keeps what it proved before its time ran out: each
+            # proved verdict is a kernel-checked proof, whatever happened after it
+            specs = events.verdicts(bm["name"])
+            events.emit("unit_result", status=unit_status(specs), reason="timeout", seconds=time.time() - t0,
+                        generated=len(specs), **{k: sum(1 for s in specs if s["status"] == k)
+                                                 for k in ("proved", "refuted", "unproved")})
         else:
             events.emit("unit_result", status=report["status"], seconds=time.time() - t0,
                         **{k: report[k + "_count"] for k in ("generated", "proved", "refuted", "unproved")})
