@@ -724,6 +724,14 @@ def run_static_full_run():
             os.makedirs("bench")
             with open(bench.SPLIT, "w", encoding="utf-8") as f:
                 json.dump(split, f)
+            key = os.environ.pop("ANTHROPIC_API_KEY")
+            try:
+                why = refused(lambda: bench.run("all", "k0", {}, final=True, checker=_Builds()))
+            finally:
+                os.environ["ANTHROPIC_API_KEY"] = key
+            check("a run without ANTHROPIC_API_KEY stops before it claims its tag or starts a process",
+                  "ANTHROPIC_API_KEY" in why and not os.path.exists(os.path.join(".lss", "bench", "k0")) and not calls,
+                  why)
             why = refused(lambda: bench.run("all", "a1", {}, checker=_Builds()))
             check("the set all holds the test set, so it runs only with --final", "--final" in why and not calls, why)
 
@@ -876,6 +884,7 @@ def run_static_llm_log():
 
 
 if static:
+    os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")  # bench.run needs one; no LLM is called here
     run_static_llm_log()
     run_static_metrics()
     run_static_results()

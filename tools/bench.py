@@ -228,6 +228,11 @@ def _set_units(set_name, suite=None):
 
 
 def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1, resume=False):
+    import synth
+    try:  # every process of the run asks the LLM: a run that cannot start claims no tag
+        synth._key()
+    except RuntimeError as e:
+        sys.exit(str(e))
     if set_name in ("test", "all") and not final and not suite:
         sys.exit(f"the {set_name} set holds the test set, which runs once, for the final numbers: pass --final")
     out_dir = os.path.join(".lss", "bench", tag)
