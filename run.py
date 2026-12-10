@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 import lss_config as _lss_config
 
-from lean import LeanChecker, Cache, get_lean_calls, crate_env_error
+from lean import LeanChecker, Cache, CrateEnvUnavailable, get_lean_calls, crate_env_error
 import lean_server as _lean_server
 from synth import LLMClient, synthesize, _func_name, get_llm_calls
 import events
@@ -80,7 +80,7 @@ def _with_timeout(fn, timeout):
             result[0] = fn()
         except _lean_server.Cancelled:
             pass  # stopped after its time ran out; the caller already reports the timeout
-        except Exception as e:
+        except (Exception, CrateEnvUnavailable) as e:
             exc[0] = e
         finally:
             done.set()
@@ -113,19 +113,24 @@ def _with_timeout(fn, timeout):
 def run_bench(bm, args, llm, checker, project_dir=None, func_source=None):
     """one function. every LLM and Lean call it makes is logged with unit=<bench name>, and it ends with
     one unit_result event: the status, the spec counts and the wall seconds, also
-    after a timeout or a crash (status unknown, with the reason)."""
+    after a timeout or a crash (status unknown, with the reason). a crate env that
+    cannot be built on this machine now (CrateEnvUnavailable) ends the process
+    instead, with no unit_result, so --resume runs the function again."""
     t0 = time.time()
     print(f"\n--- {bm['name']} ---")  # at the start, so a long attempt never looks like a hang
     with events.context(unit=bm["name"]):
-        env_error = crate_env_error(checker, project_dir) if bm.get("source") == "rust-aeneas" else None
-        if env_error:
-            # no environment means no check can run: stop before any LLM call
-            print(f"  not attempted: the crate's Lean code does not build: {env_error}")
-            events.emit("unit_result", status="unknown", reason=f"crate env: {env_error}"[:160],
-                        seconds=time.time() - t0)
-            return None
         try:
+            env_error = crate_env_error(checker, project_dir) if bm.get("source") == "rust-aeneas" else None
+            if env_error:
+                # no environment means no check can run: stop before any LLM call
+                print(f"  not attempted: the crate's Lean code does not build: {env_error}")
+                events.emit("unit_result", status="unknown", reason=f"crate env: {env_error}"[:160],
+                            seconds=time.time() - t0)
+                return None
             report = _run_bench(bm, args, llm, checker, project_dir, func_source)
+        except CrateEnvUnavailable as e:
+            print(f"  stopped: the crate env could not be built ({e}); finish the run with tools/bench.py --resume")
+            raise SystemExit(3) from e
         except Exception as e:
             events.emit("unit_result", status="unknown", reason=f"crash: {type(e).__name__}",
                         seconds=time.time() - t0)

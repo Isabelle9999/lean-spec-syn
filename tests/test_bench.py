@@ -218,6 +218,39 @@ def run_static_results():
             check("a function whose crate does not build is unknown at once, with the build error, before any LLM call",
                   out is None and not asked and len(res) == 1 and res[0]["status"] == "unknown"
                   and res[0]["reason"] == "crate env: :12:4: error: Unknown identifier `x`", str(res))
+
+            import lean
+
+            class _Unavailable:  # a crate env that times out twice on a loaded machine
+                def _aeneas_env_for(self, p):
+                    raise lean.CrateEnvUnavailable(f"{p}: rc 1, timed out True")
+
+            class _Builds2(_Builds):  # builds, and gives a unit its prompt context
+                def unit_context(self, p, name):
+                    return ""
+
+            def env_lost(*a, **k):  # mid-function, through the pipeline's own handlers
+                try:
+                    _Unavailable()._aeneas_env_for("/s/slow")
+                except Exception:
+                    asked.append("swallowed")
+                return []
+            stops = []
+            for name, checker, synth_fn in (("b5", _Unavailable(), lambda *a, **k: asked.append(1) or []),
+                                            ("b6", _Builds2(), env_lost)):
+                asked.clear()
+                run.synthesize = synth_fn
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        run.run_bench(dict(bm, name=name, source="rust-aeneas"), args, None, checker,
+                                      project_dir="/s/slow")
+                except SystemExit as e:
+                    stops.append(e.code)
+            res = [e for e in _read_events(path) if e["kind"] == "unit_result" and e["unit"] in ("b5", "b6")]
+            check("a crate env that cannot be built on this machine (twice timed out) stops the process with "
+                  "code 3 and leaves the function without a result, before or during the function, so --resume runs "
+                  "it again; it is never recorded as a crate that does not build",
+                  stops == [3, 3] and not res and "swallowed" not in asked, f"{stops} {res} {asked}")
         finally:
             run.synthesize, run.check_trait_obligations = saved
     finally:
