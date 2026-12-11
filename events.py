@@ -7,6 +7,7 @@ from contextvars import ContextVar
 _ctx: ContextVar[dict] = ContextVar("lss_ctx", default={})
 _state: dict = {}
 _stats: dict = {}
+_verdicts: dict = {}  # unit -> {statement: its last verdict}, for this process
 
 
 def configure(run_id, config):
@@ -20,6 +21,7 @@ def configure(run_id, config):
     fh = open(f".lss/runs/run_{run_id}.events.jsonl", "a", encoding="utf-8", buffering=1)  # noqa: SIM115
     atexit.register(fh.close)
     _state.update({"run_id": run_id, "config_hash": config_hash, "fh": fh})
+    _verdicts.clear()
     _stats.update({"llm_calls": 0, "input_tokens": 0, "output_tokens": 0,
                    "cached_tokens": 0, "usd": 0.0, "lean_calls": 0, "lean_s": 0.0})
 
@@ -82,6 +84,8 @@ def emit(kind, **fields):
         **fields,
     }
     _state["fh"].write(json.dumps(row) + "\n")
+    if kind == "verdict" and "unit" in row:
+        _verdicts.setdefault(row["unit"], {})[row.get("stmt")] = row.get("status")
     if kind == "llm":
         _stats["llm_calls"] += 1
         _stats["input_tokens"] += fields.get("input_tokens", 0)
@@ -91,6 +95,12 @@ def emit(kind, **fields):
     elif kind == "lean":
         _stats["lean_calls"] += 1
         _stats["lean_s"] += fields.get("elapsed", 0.0)
+
+
+def verdicts(unit):
+    """unit's specs this process decided, each with its last verdict: what a function
+    that ran out of time had proved by then (run.run_bench)."""
+    return [{"stmt": s, "status": st} for s, st in _verdicts.get(unit, {}).items()]
 
 
 def get_stats():

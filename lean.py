@@ -80,6 +80,16 @@ TACTICS = [
     "by_contra h; exact absurd (by assumption) h",
 ]
 
+
+class CrateEnvUnavailable(BaseException):
+    """the crate's env could not be built, twice, for a reason Lean does not name: a
+    time-out, or a killed or crashed REPL, as on a loaded machine. that is not a fact
+    about the crate, so no function is recorded as one whose crate does not build: the
+    run stops instead (run.run_bench), and tools/bench.py --resume finishes it. a
+    BaseException, as lean_server.Cancelled is, so the pipeline's `except Exception`
+    handlers let it through instead of building the env again for every candidate."""
+
+
 @dataclass
 class ProofResult:
     proved: bool
@@ -812,12 +822,15 @@ class LeanChecker:
         if not ok:
             errs = _errors(combined)
             # a failure Lean names (an error in the crate) is the crate's; one it does not
-            # (a time-out, a crashed or memory-killed REPL on a loaded machine) is tried once more
+            # (a time-out, a crashed or memory-killed REPL on a loaded machine) is tried once
+            # more, and a second one stops the run (CrateEnvUnavailable)
             why = (f"rc {r.rc}, timed out {r.timed_out}, memory-killed {r.mem_killed}, "
                    f"server restarts {server.stats()['restarts']}")
             print(f"  aeneas env build failed ({why}): {(errs[0] if errs else combined.strip())[:200]}")
-            if retry and (r.timed_out or r.mem_killed or r.restarted or not errs):
-                return self._aeneas_build_env(project_dir, retry=False)
+            if r.timed_out or r.mem_killed or r.restarted or not errs:
+                if retry:
+                    return self._aeneas_build_env(project_dir, retry=False)
+                raise CrateEnvUnavailable(f"{project_dir}: {why}")
             combined = f"{why}: {combined}"
         state = {"env": r.new_env, "env0": r0.new_env, "crate": g.crate, "admitted": [], "active": {}, "helpers": {},
                  "restarts": server.stats()["restarts"], "ok": ok, "error": combined[:300]}

@@ -194,6 +194,20 @@ def run_static_results():
             check("a timeout still ends with one unit_result, status unknown",
                   len(res) == 1 and res[0]["status"] == "unknown" and res[0]["reason"] == "timeout", str(res))
 
+            def proves_then_slows(*a, **k):  # two specs decided, one proved (it was unproved first), then slow
+                for st in ("unproved", "proved"):
+                    events.emit("verdict", stmt="f x ⦃ r => r = x ⦄", status=st)
+                events.emit("verdict", stmt="f x ⦃ r => r = 0 ⦄", status="unproved")
+                time.sleep(3)
+            run.synthesize = proves_then_slows
+            with contextlib.redirect_stdout(io.StringIO()):
+                run.run_bench(dict(bm, name="b2p"), argparse.Namespace(**{**vars(args), "timeout": 1}), None, None)
+            res = [e for e in _read_events(path) if e["kind"] == "unit_result" and e["unit"] == "b2p"]
+            check("a function that runs out of time keeps the specs it proved before: its unit_result counts each "
+                  "spec's last verdict, so a proved one makes it proved",
+                  len(res) == 1 and res[0]["status"] == "proved_total" and res[0]["reason"] == "timeout"
+                  and (res[0]["generated"], res[0]["proved"], res[0]["unproved"]) == (2, 1, 1), str(res))
+
             def boom(*a, **k):
                 raise ValueError("x")
             run.synthesize = boom
@@ -218,6 +232,39 @@ def run_static_results():
             check("a function whose crate does not build is unknown at once, with the build error, before any LLM call",
                   out is None and not asked and len(res) == 1 and res[0]["status"] == "unknown"
                   and res[0]["reason"] == "crate env: :12:4: error: Unknown identifier `x`", str(res))
+
+            import lean
+
+            class _Unavailable:  # a crate env that times out twice on a loaded machine
+                def _aeneas_env_for(self, p):
+                    raise lean.CrateEnvUnavailable(f"{p}: rc 1, timed out True")
+
+            class _Builds2(_Builds):  # builds, and gives a unit its prompt context
+                def unit_context(self, p, name):
+                    return ""
+
+            def env_lost(*a, **k):  # mid-function, through the pipeline's own handlers
+                try:
+                    _Unavailable()._aeneas_env_for("/s/slow")
+                except Exception:
+                    asked.append("swallowed")
+                return []
+            stops = []
+            for name, checker, synth_fn in (("b5", _Unavailable(), lambda *a, **k: asked.append(1) or []),
+                                            ("b6", _Builds2(), env_lost)):
+                asked.clear()
+                run.synthesize = synth_fn
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        run.run_bench(dict(bm, name=name, source="rust-aeneas"), args, None, checker,
+                                      project_dir="/s/slow")
+                except SystemExit as e:
+                    stops.append(e.code)
+            res = [e for e in _read_events(path) if e["kind"] == "unit_result" and e["unit"] in ("b5", "b6")]
+            check("a crate env that cannot be built on this machine (twice timed out) stops the process with "
+                  "code 3 and leaves the function without a result, before or during the function, so --resume runs "
+                  "it again; it is never recorded as a crate that does not build",
+                  stops == [3, 3] and not res and "swallowed" not in asked, f"{stops} {res} {asked}")
         finally:
             run.synthesize, run.check_trait_obligations = saved
     finally:
@@ -677,6 +724,14 @@ def run_static_full_run():
             os.makedirs("bench")
             with open(bench.SPLIT, "w", encoding="utf-8") as f:
                 json.dump(split, f)
+            key = os.environ.pop("ANTHROPIC_API_KEY")
+            try:
+                why = refused(lambda: bench.run("all", "k0", {}, final=True, checker=_Builds()))
+            finally:
+                os.environ["ANTHROPIC_API_KEY"] = key
+            check("a run without ANTHROPIC_API_KEY stops before it claims its tag or starts a process",
+                  "ANTHROPIC_API_KEY" in why and not os.path.exists(os.path.join(".lss", "bench", "k0")) and not calls,
+                  why)
             why = refused(lambda: bench.run("all", "a1", {}, checker=_Builds()))
             check("the set all holds the test set, so it runs only with --final", "--final" in why and not calls, why)
 
@@ -829,6 +884,7 @@ def run_static_llm_log():
 
 
 if static:
+    os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")  # bench.run needs one; no LLM is called here
     run_static_llm_log()
     run_static_metrics()
     run_static_results()
