@@ -1210,6 +1210,27 @@ def run_static_journal():
         check("new specs are named past the replayed ones, so no name is used twice",
               second._aeneas_admit_counter.get("/crate") == 5, str(second._aeneas_admit_counter))
 
+        # a process of a run with --workers: an earlier depth's journal is replayed, read
+        # only, and its specs are named from its own range
+        own = os.path.join(os.path.dirname(journal), "journal-Crate-d002-w1.jsonl")
+        fake.sent.clear()
+        with Patch((os, "environ", {**os.environ, "LSS_JOURNAL": own, "LSS_JOURNAL_REPLAY": journal,
+                                    "LSS_ADMIT_BASE": str(3 * lean.ADMIT_RANGE)})):
+            with contextlib.redirect_stdout(io.StringIO()):
+                par = lean.LeanChecker(project_dir="/aeneas")
+                st_p = par._aeneas_env_for("/crate")
+                par._aeneas_admit("/crate", st_p, f"lss_admitted_{par._aeneas_admit_counter.get('/crate', -1)}", stmt, "unfold Crate.f; step*",
+                                  "Crate.f")
+        own_rows = []
+        if os.path.exists(own):
+            with open(own, encoding="utf-8") as f:
+                own_rows = [json.loads(x) for x in f if x.strip()]
+        check("a process of a parallel run replays the earlier depths' journals, writes only its own, and names "
+              "its specs from its own range, so two processes never pick one name",
+              [a[0] for a in st_p["admitted"]][:1] == ["lss_admitted_4"] and len(lines()) == 2
+              and [r.get("admit") for r in own_rows] == [f"lss_admitted_{3 * lean.ADMIT_RANGE}"],
+              f"{st_p['admitted']} {own_rows}")
+
         with open(journal, "a", encoding="utf-8") as f:
             f.write('{"project": "/crate", "admit": "lss_adm')  # the process was killed mid-write
         out = io.StringIO()
