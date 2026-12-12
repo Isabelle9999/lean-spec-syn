@@ -145,22 +145,34 @@ def _journal_raw(path, text):
         f.write(text)
 
 
+# a process of a parallel run names its admitted specs from its own range,
+# lss_admitted_<LSS_ADMIT_BASE + k>, so two processes at one depth never pick one name
+ADMIT_RANGE = 1_000_000
+
+
 def _journal_entries(project_dir):
-    """the journal's entries for this crate, in the order they happened."""
-    path = os.environ.get("LSS_JOURNAL")
-    if not path or not os.path.exists(path):
-        return []
+    """the journal's entries for this crate, in the order they happened: first those
+    of LSS_JOURNAL_REPLAY (what a process of a run with --workers needs from the
+    earlier depths, read only), then those of this process's own, LSS_JOURNAL."""
+    own = os.environ.get("LSS_JOURNAL")
     rows = []
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
-    for line in text.splitlines():
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:  # a line cut short when the process was killed mid-write
-            print(f"  journal: {path}: a broken line is skipped: {line[:80]!r}")
-    if text and not text.endswith("\n"):  # so this process's first entry starts a line of its own
-        _journal_raw(path, "\n")
+    for path in [p for p in (os.environ.get("LSS_JOURNAL_REPLAY"), own) if p]:
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        for line in text.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:  # a line cut short when the process was killed mid-write
+                print(f"  journal: {path}: a broken line is skipped: {line[:80]!r}")
+        if path == own and text and not text.endswith("\n"):  # so this process's first entry starts a line of its own
+            _journal_raw(path, "\n")
     return [r for r in rows if r.get("project") == project_dir]
+
+
+def _admit_base():
+    return int(os.environ.get("LSS_ADMIT_BASE", "0"))
 
 
 _CRATE_IMPORT = re.compile(r"^import\s+(\S+)\.Code\.\w+\s*$", re.MULTILINE)
@@ -896,8 +908,9 @@ class LeanChecker:
                 self._aeneas_admit(project_dir, state, e["admit"], e["stmt"], e["tactic"], e["unit"], record=False)
                 if len(state["admitted"]) == before:
                     failed.append(e["admit"])
+        base = _admit_base()
         ns = [int(m.group(1)) for e in entries if (m := re.fullmatch(r"lss_admitted_(\d+)", e.get("admit", "")))]
-        self._aeneas_admit_counter[project_dir] = max([self._aeneas_admit_counter.get(project_dir, 0)]
+        self._aeneas_admit_counter[project_dir] = max([self._aeneas_admit_counter.get(project_dir, base)]
                                                       + [n + 1 for n in ns])
         print(f"  journal replay: {project_dir}: {len(entries) - len(failed)} of {len(entries)} entries"
               + (f"; failed: {', '.join(failed)}" if failed else ""))
@@ -1248,7 +1261,7 @@ class LeanChecker:
         """a winning aeneas-layer attempt: check modularity, admit it, report it."""
         state = self._aeneas_env_for(project_dir)
         modular, body = self._modularity(g, state, unit, stmt, tactic)
-        n = self._aeneas_admit_counter.get(project_dir, 0)
+        n = self._aeneas_admit_counter.get(project_dir, _admit_base())
         self._aeneas_admit_counter[project_dir] = n + 1
         self._aeneas_admit(project_dir, state, f"lss_admitted_{n}", stmt, tactic, unit)
         return ProofResult(proved=True, method=f"aeneas:{label}", error="", proof_text=tactic,
