@@ -671,16 +671,29 @@ def run_static_full_run():
     print("[full runs]")
     graphs = {"/s/a": _FakeGraph("A", {"A.f": (10, [], False), "A.g": (30, ["A.f"], False), "A.o": (5, [], True)}),
               "/s/b": _FakeGraph("B", {"B.h": (12, [], False), "B.k": (14, [], False)}),
-              "/s/c": _FakeGraph("C", {"C.p": (8, [], False), "C.q": (20, ["C.p"], False), "C.z": (3, [], True)})}
+              "/s/c": _FakeGraph("C", {"C.p": (8, [], False), "C.q": (20, ["C.p"], False), "C.z": (3, [], True)}),
+              "/s/d": _FakeGraph("D", {"D.a": (5, ["D.b", "D.c"], False), "D.b": (5, ["D.c"], False),
+                                       "D.c": (5, [], False), "D.e": (5, [], False),
+                                       "D.x": (5, ["D.y"], False), "D.y": (5, ["D.x"], False)})}
     benches = {p: [{"name": "rust_" + n.split(".")[1], "lean_name": n} for n in g.defs] for p, g in graphs.items()}
     cfg = lambda: {"suite": ["/s/a", "/s/b"], "dev_size": 2, "seed": 0}  # noqa: E731
     calls = []
     lock = threading.Lock()
     both = threading.Barrier(2, timeout=10)  # broken unless two crates run at the same time
 
+    stop_at = [None]  # a function whose process stops (CrateEnvUnavailable: exit 3)
+
     def fake_run(argv, stdout=None, stderr=None, env=None):
         with lock:
             calls.append((argv, env))
+        if env and "LSS_JOURNAL_REPLAY" in env:  # a process of a run with --workers journals a helper and a spec
+            with open(env["LSS_JOURNAL"], "a", encoding="utf-8") as f:  # for each function, and a cut line
+                for b in argv[argv.index("--bench") + 1:argv.index("--force-full")]:
+                    f.write(json.dumps({"helper": f"h_{b}", "text": ""}) + "\n")
+                    f.write(json.dumps({"unit": "D." + b[5:], "admit": f"s_{b}"}) + "\n")
+                f.write('{"unit": "D.')
+        if stop_at[0] in argv:
+            return subprocess.CompletedProcess(argv, 3)
         if parallel:
             try:
                 both.wait()
@@ -768,7 +781,7 @@ def run_static_full_run():
             events_file(10, "a1", "/s/b", {}, {**now, "repo": "0000000"})
             why.append(refused(lambda: bench.run("all", "a1", {}, final=True, checker=_Builds(), resume=True)))
             check("a resume with other overrides, a rerun without --resume and a resume on changed code are refused",
-                  not calls and "another set, crates or overrides" in why[0] and "--resume to finish it" in why[1]
+                  not calls and "another set, crates, overrides or --workers" in why[0] and "--resume to finish it" in why[1]
                   and "changed since tag a1 began" in why[2], str(why))
             os.remove(".lss/runs/run_10.events.jsonl")
 
@@ -806,6 +819,49 @@ def run_static_full_run():
             check("--suite runs every function of its crates that has a body, as the set suite",
                   meta["sets"] == {"rust_p@C": "suite", "rust_q@C": "suite"} and ran() == {"/s/c": ["rust_p", "rust_q"]}
                   and "loop" not in meta["kinds"]["rust_q@C"], f"{meta} {ran()}")
+
+            # --workers: one crate depth by depth, each depth over several processes at once
+            d_all = ["rust_a", "rust_b", "rust_c", "rust_e", "rust_x", "rust_y"]
+            depths = bench._depths("/s/d", d_all)[0]
+            check("a crate's functions by depth: every callee at a smaller depth, a recursive group at one depth",
+                  depths == [["rust_c", "rust_e", "rust_x", "rust_y"], ["rust_b"], ["rust_a"]], str(depths))
+
+            def waves():
+                return [(sorted(a[a.index("--bench") + 1:a.index("--force-full")]), e) for a, e in calls]
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                bench.run("all", "w1", {}, checker=_Builds(), suite=["/s/d"], workers=2)
+            w = waves()
+
+            def replayed(e):
+                with open(e["LSS_JOURNAL_REPLAY"], encoding="utf-8") as f:
+                    rows = [json.loads(x) for x in f]
+                return sorted(r["admit"] for r in rows if "admit" in r), len([r for r in rows if "helper" in r])
+            check("--workers 2 runs a crate depth by depth, a depth's functions split over two processes at once; "
+                  "each writes its own journal and names its specs from its own range",
+                  sorted(n for n, _ in w[:2]) == [["rust_c", "rust_x"], ["rust_e", "rust_y"]]
+                  and [n for n, _ in w[2:]] == [["rust_b"], ["rust_a"]]
+                  and len({e["LSS_JOURNAL"] for _, e in w}) == 4 and len({e["LSS_ADMIT_BASE"] for _, e in w}) == 4,
+                  str([(n, {k: v for k, v in e.items() if k.startswith("LSS_")}) for n, e in w]))
+            check("a deeper process replays every earlier helper but only its functions' callees' specs, "
+                  "and skips a journal line cut short",
+                  replayed(w[2][1]) == (["s_rust_c"], 4) and replayed(w[3][1]) == (["s_rust_b", "s_rust_c"], 5)
+                  and replayed(w[0][1]) == ([], 0), str([replayed(e) for _, e in w]))
+            calls.clear()
+            stop_at[0] = "rust_x"
+            with contextlib.redirect_stdout(io.StringIO()):
+                bench.run("all", "w2", {}, checker=_Builds(), suite=["/s/d"], workers=2)
+            stop_at[0] = None
+            check("a process that stops ends its crate's run at that depth: no deeper function starts, "
+                  "so --resume finishes it", len(calls) == 2 and not any("rust_b" in a for a, _ in calls), str(waves()))
+            calls.clear()
+            why = refused(lambda: bench.run("all", "w2", {}, checker=_Builds(), suite=["/s/d"], resume=True))
+            with contextlib.redirect_stdout(io.StringIO()):
+                bench.run("all", "w2", {}, checker=_Builds(), suite=["/s/d"], resume=True, workers=2)
+            check("a resume keeps --workers, and numbers its depths after the journals already written, so none "
+                  "is written twice",
+                  "--workers" in why and len(calls) == 4 and all("-d001-" not in e["LSS_JOURNAL"] for _, e in calls),
+                  f"{why} {waves()}")
     finally:
         os.chdir(old_cwd)
 

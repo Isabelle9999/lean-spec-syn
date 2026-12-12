@@ -3,7 +3,7 @@
   python tools/bench.py select [--size 10] [--seed 0]   writes bench/split.json
   python tools/bench.py run dev --tag baseline [--set proof.rust_hammer=true]
   python tools/bench.py run all --tag full1 --final [--jobs 2] [--resume]
-  python tools/bench.py run all --tag sym1 --suite CRATE_DIR... [--jobs 2] [--resume]
+  python tools/bench.py run all --tag sym1 --suite CRATE_DIR... [--jobs 2] [--workers 2] [--resume]
   python tools/bench.py report baseline
   python tools/bench.py compare baseline hammer
 
@@ -227,7 +227,7 @@ def _set_units(set_name, suite=None):
     return [{**u, "set": n} for n in names for u in split[n]]
 
 
-def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1, resume=False):
+def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1, resume=False, workers=1):
     import synth
     try:  # every process of the run asks the LLM: a run that cannot start claims no tag
         synth._key()
@@ -249,12 +249,12 @@ def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1,
             "kinds": {u["bench"] + "@" + u["crate"]: u["kinds"] for u in units},
             "callees": [b + "@" + c for c, bs in runs.items() for b in bs
                         if b not in {u["bench"] for u in units if u["crate"] == c}],
-            "paths": paths, "overrides": overrides}
+            "paths": paths, "overrides": overrides, "workers": workers}
     if os.path.exists(meta_path):  # --resume: the same run, finished where it stopped
         with open(meta_path, encoding="utf-8") as f:
             old = json.load(f)
         if {k: old.get(k) for k in meta} != meta:
-            sys.exit(f"--resume: tag {tag} was run with another set, crates or overrides; use a new tag")
+            sys.exit(f"--resume: tag {tag} was run with another set, crates, overrides or --workers; use a new tag")
         import run as _run
         now = _run._pins()
         before = [evs[0]["pins"] for _, evs in _tag_events(tag) if evs[0].get("pins") not in (None, now)]
@@ -270,23 +270,95 @@ def run(set_name, tag, overrides, final=False, checker=None, suite=None, jobs=1,
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=1)
 
+    def process(crate, benches, log, **files):
+        env = {**os.environ, "LSS_BENCH_TAG": tag, "LSS_OVERRIDES": json.dumps(overrides), **files}
+        with open(log, "a", encoding="utf-8") as f:
+            return subprocess.run([sys.executable, "run.py", "--rust-project", paths[crate], "--bench", *benches,
+                                   "--force-full"], stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+
     def one(crate):
         # one process per crate, its functions callees first (run.py sorts them): a
         # caller's proof steps through the specs its callees proved in that process,
         # and through those of an earlier process of this run, replayed from the
         # crate's journal. its own proof cache, journal and log, so processes of two
         # crates never write one file
-        env = {**os.environ, "LSS_BENCH_TAG": tag, "LSS_OVERRIDES": json.dumps(overrides),
-               "LSS_CACHE_PATH": os.path.join(out_dir, f"cache-{crate}.json"),
-               "LSS_JOURNAL": os.path.join(out_dir, f"journal-{crate}.jsonl")}
         log = os.path.join(out_dir, f"{crate}.log")
         print(f"{crate}: {len(runs[crate])} functions (log {log})", flush=True)
-        with open(log, "a", encoding="utf-8") as f:
-            r = subprocess.run([sys.executable, "run.py", "--rust-project", paths[crate],
-                                "--bench", *runs[crate], "--force-full"], stdout=f, stderr=subprocess.STDOUT, env=env)
-        print(f"{crate}: exit {r.returncode}", flush=True)
+        if workers > 1:
+            return by_depth(crate)
+        code = process(crate, runs[crate], log, LSS_CACHE_PATH=os.path.join(out_dir, f"cache-{crate}.json"),
+                       LSS_JOURNAL=os.path.join(out_dir, f"journal-{crate}.jsonl"))
+        print(f"{crate}: exit {code}", flush=True)
+
+    def by_depth(crate):
+        # --workers N: the crate's functions depth by depth (_depths), each depth split
+        # over N processes at once. a process replays, from the journals of the earlier
+        # depths, every helper and the specs of its functions' callees (a replay proves
+        # each spec again, and no other spec can fire in their proofs), so a caller
+        # still steps through its callees' specs. it writes its own journal and names
+        # its specs from its own range (lean.ADMIT_RANGE), so the processes of one depth
+        # never write one file or pick one name. a process that stops ends the crate's
+        # run there: the next depth's callers need its specs
+        import lean
+        def journals():
+            return sorted(glob.glob(os.path.join(out_dir, f"journal-{crate}-d*.jsonl")))
+        first = 1 + max((int(p.rsplit("-d", 1)[1].split("-")[0]) for p in journals()), default=0)
+        levels, callees = _depths(paths[crate], runs[crate])
+        for d, level in enumerate(levels, start=first):
+            parts = [p for p in (level[i::workers] for i in range(workers)) if p]
+            rows = []
+            for p in journals():
+                with open(p, encoding="utf-8") as f:
+                    rows += [ln for ln in f if ln.strip()]
+
+            def part(i):
+                need = set().union(*(callees[b] for b in parts[i]))
+                replay = os.path.join(out_dir, f"replay-{crate}-d{d:03d}-w{i}.jsonl")
+                with open(replay, "w", encoding="utf-8") as f:
+                    for ln in rows:
+                        try:
+                            e = json.loads(ln)
+                        except json.JSONDecodeError:  # a line cut short when its process was killed
+                            continue
+                        if "helper" in e or e.get("unit") in need:
+                            f.write(json.dumps(e) + "\n")
+                return process(crate, parts[i], os.path.join(out_dir, f"{crate}-w{i}.log"),
+                               LSS_CACHE_PATH=os.path.join(out_dir, f"cache-{crate}-w{i}.json"),
+                               LSS_JOURNAL=os.path.join(out_dir, f"journal-{crate}-d{d:03d}-w{i}.jsonl"),
+                               LSS_JOURNAL_REPLAY=replay, LSS_ADMIT_BASE=str((d * workers + i) * lean.ADMIT_RANGE))
+            with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+                codes = list(pool.map(part, range(len(parts))))
+            print(f"{crate}: depth {d}: {len(level)} functions in {len(parts)} processes, exit {codes}", flush=True)
+            if any(codes):
+                print(f"{crate}: stopped at depth {d}; finish the run with --resume", flush=True)
+                return
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         list(pool.map(one, runs))
+
+
+def _depths(path, benches):
+    """one crate's functions of a run, by depth: every callee of a function that is in
+    the run sits at a smaller depth, and a recursive group shares one, so the
+    functions of one depth can run at once (run --workers). also each function's
+    callees, by Lean name."""
+    import networkx as nx
+    import callgraph
+    import loader
+    g = callgraph.for_project(path)
+    wanted = set(benches)
+    bench_of = {b["lean_name"]: b["name"] for b in loader.load_rust_project(path) if b["name"] in wanted}
+    calls = nx.DiGraph()
+    calls.add_nodes_from(bench_of)
+    below = {n: g.transitive_callees(n) for n in bench_of}
+    calls.add_edges_from((n, c) for n in bench_of for c in below[n] if c in bench_of and c != n)
+    groups = nx.condensation(calls)  # a recursive group is one node; edges go caller to callee
+    depth = {}
+    for s in reversed(list(nx.topological_sort(groups))):
+        depth[s] = 1 + max((depth[t] for t in groups.successors(s)), default=0)
+    out = {}
+    for s, members in groups.nodes(data="members"):
+        out.setdefault(depth[s], []).extend(bench_of[n] for n in members)
+    return [sorted(out[d]) for d in sorted(out)], {b: set(below[n]) for n, b in bench_of.items()}
 
 
 def _finished(tag, paths, runs_dir=os.path.join(".lss", "runs")):
@@ -490,6 +562,8 @@ def main(argv=None):
     r.add_argument("--suite", nargs="+", metavar="CRATE", help="run crates outside the split (set all)")
     r.add_argument("--jobs", type=int, default=1, help="crates run at once, each in its own process")
     r.add_argument("--resume", action="store_true", help="finish a run of this tag that stopped")
+    r.add_argument("--workers", type=int, default=1,
+                   help="processes per crate at once: its functions run depth by depth, each depth split over them")
     rp = sub.add_parser("report")
     rp.add_argument("tag")
     c = sub.add_parser("compare")
@@ -506,7 +580,8 @@ def main(argv=None):
         if args.suite and args.set != "all":
             sys.exit("--suite runs every function of the crates it names: use the set all")
         run(args.set, args.tag, _overrides(args.overrides), final=args.final,
-            suite=[os.path.expanduser(p) for p in args.suite or []], jobs=args.jobs, resume=args.resume)
+            suite=[os.path.expanduser(p) for p in args.suite or []], jobs=args.jobs, resume=args.resume,
+            workers=args.workers)
     elif args.cmd == "report":
         report(args.tag)
     else:
