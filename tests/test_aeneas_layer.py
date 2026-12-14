@@ -268,6 +268,24 @@ theorem t_product (a b : Aeneas.Std.U32) (ha : a.val < 3329) (hb : b.val ≤ 655
     check("a masked value's bound reaches scalar_tac, and +nonLin bounds a product of two bounded values",
           r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or "")), ((r.stdout or "") + (r.stderr or ""))[:400])
 
+    # the value of a number read from bytes, closed by simp alone (the facts are simp
+    # lemmas), and every byte-value fact proved by the kernel alone
+    facts = ["lss_fromLEBytes_toNat", "lss_U16_from_le_bytes_val", "lss_U32_from_le_bytes_val",
+             "lss_U64_from_le_bytes_val", "lss_toLEBytes_getElem!_toNat", "lss_to_le_bytes_getElem!_val"]
+    r = run("byte values", """
+theorem t_le16 (a : Aeneas.Std.Array Aeneas.Std.U8 2#usize) :
+    (Aeneas.Std.core.num.U16.from_le_bytes a).val = a.val[0]!.val + 256 * a.val[1]!.val := by
+  simp
+""" + "\n".join(f"#print axioms {n}" for n in facts))
+    out = (r.stdout or "") + (r.stderr or "")
+    info = "\n".join(m["text"] for m in (r.messages or []) if m.get("severity") == "info")  # #print axioms
+    axioms = re.findall(r"'(?:[\w.]+\.)?(lss_\w+!?\w*)' depends on axioms: \[([^\]]*)\]", info)
+    check("a number read from bytes has its value by simp, and each byte-value fact is proved by the kernel "
+          "alone (no sorry, no native code)",
+          r.rc == 0 and not lean._errors(out) and sorted(n for n, _ in axioms) == sorted(facts)
+          and all(set(a.split(", ")) <= {"propext", "Classical.choice", "Quot.sound"} for _, a in axioms),
+          (out + info)[:600])
+
     for label, stmt in (("equation", SWAP_EQ), ("exists", SWAP_EX), ("exists-true", SWAP_EX_TRUE),
                         ("forall-arrow", SWAP_FORALL)):
         r = run(label, f"theorem t_{label.replace('-', '_')} : {stmt} := by\n"
