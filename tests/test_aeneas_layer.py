@@ -286,6 +286,22 @@ theorem t_le16 (a : Aeneas.Std.Array Aeneas.Std.U8 2#usize) :
           and all(set(a.split(", ")) <= {"propext", "Classical.choice", "Quot.sound"} for _, a in axioms),
           (out + info)[:600])
 
+    # a derived PartialEq on an enum, as Aeneas translates it: equal discriminants iff equal
+    # values. split into cases it closes once the discriminant is a simp fact (the crate
+    # fact lean.constant_val_lemmas makes for it), and not without
+    enum = ("@[discriminant isize [1,2]]\ninductive t_enum.E where\n| A : t_enum.E\n| B : t_enum.E\n\n")
+
+    class _EnumGraph:
+        names, crate_text, crate = set(), enum, ""  # declared outside any namespace
+    eq = ("theorem t_disc (x y : t_enum.E) : decide (x.read_discriminant = y.read_discriminant) = true ↔ x = y := by\n"
+          f"  cases x <;> cases y\n  {lean.AENEAS_CLOSE}\n")
+    r = run("discriminant", enum + lean.constant_val_lemmas(_EnumGraph()) + "\n" + eq)
+    r0 = run("no discriminant fact", enum + eq)
+    check("an enum's derived equality closes once its discriminant is a simp fact, and not without",
+          r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or ""))
+          and lean._errors((r0.stdout or "") + (r0.stderr or "")),
+          ((r.stdout or "") + (r.stderr or ""))[:400] + " | " + ((r0.stdout or "") + (r0.stderr or ""))[:200])
+
     for label, stmt in (("equation", SWAP_EQ), ("exists", SWAP_EX), ("exists-true", SWAP_EX_TRUE),
                         ("forall-arrow", SWAP_FORALL)):
         r = run(label, f"theorem t_{label.replace('-', '_')} : {stmt} := by\n"

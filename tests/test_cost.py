@@ -1271,6 +1271,9 @@ def run_static_constants():
                  "symcrust.mlkem.f": "def mlkem.f (x : Std.U32) : Result Std.U32 := do\n"
                                      "  let p := mlkem.key.PARAMS\n  let z := mlkem.ntt.ZETA\n  x + mlkem.ntt.Q"}
         names = set(texts)
+        crate_text = ("@[discriminant isize [1,2,3]]\ninductive mlkem.key.Params where\n| MlKem512 : mlkem.key.Params\n"
+                      "/-- [c::Mode] -/\n@[discriminant isize]\ninductive c.Mode where\n| A : c.Mode\n"
+                      "inductive c.Tree where\n| leaf : c.Tree\n")
 
         def def_text(self, n):
             return self.texts.get(n)
@@ -1279,12 +1282,14 @@ def run_static_constants():
             return n != "symcrust.mlkem.f" and n != "symcrust.mlkem.SIZE"
     g = _ConstGraph()
     lemmas = lean.constant_val_lemmas(g).splitlines()
-    check("each scalar constant's value becomes a lemma the solvers use, proved by unfolding it; "
-          "a struct, a table and a computed constant do not",
+    check("each scalar constant's value becomes a lemma the solvers use, proved by unfolding it, and each enum's "
+          "discriminant a simp fact; a struct, a table, a computed constant and an enum with no discriminant do not",
           lemmas == ["@[simp, scalar_tac_simps, agrind =, grind =] theorem lss_val_0 : symcrust.mlkem.ntt.NEG.val = -3327 "
                      ":= by unfold symcrust.mlkem.ntt.NEG; rfl",
                      "@[simp, scalar_tac_simps, agrind =, grind =] theorem lss_val_1 : symcrust.mlkem.ntt.Q.val = 3329 "
-                     ":= by unfold symcrust.mlkem.ntt.Q; rfl"], str(lemmas))
+                     ":= by unfold symcrust.mlkem.ntt.Q; rfl",
+                     "attribute [simp, scalar_tac_simps] symcrust.c.Mode.read_discriminant",
+                     "attribute [simp, scalar_tac_simps] symcrust.mlkem.key.Params.read_discriminant"], str(lemmas))
     check("only a struct constant the unit's code names is unfolded, never a scalar or a table",
           lean.unfold_constants(g, ["symcrust.mlkem.f"]) == "\n  try simp only [symcrust.mlkem.key.PARAMS] at *"
           and lean.unfold_constants(g, ["symcrust.mlkem.ntt.Q"]) == "", lean.unfold_constants(g, ["symcrust.mlkem.f"]))
@@ -1304,7 +1309,8 @@ def run_static_constants():
     with contextlib.redirect_stdout(out):
         env = lean.LeanChecker()._add_val_lemmas(server, g, 10)
     check("a value lemma Lean rejects is left out and named; the others are kept, in one env after another",
-          env == 11 and [e for _, e in server.sent] == [10, 10, 10] and "lss_val_0 : symcrust.mlkem.ntt.NEG" in out.getvalue(),
+          env == 13 and [e for _, e in server.sent] == [10, 10, 10, 11, 12]
+          and "lss_val_0 : symcrust.mlkem.ntt.NEG" in out.getvalue(),
           f"{env} {server.sent} {out.getvalue()}")
 
 
