@@ -827,6 +827,77 @@ def run_static_loop_request():
           len(checker.loops) == 1 and spec.get("method") != "aeneas:loop", str(spec)[:200])
 
 
+def run_static_goal_proofs():
+    print("=== static: an unproved Rust spec, one goal at a time ===")
+    import synth
+    import lean
+    import callgraph
+
+    goals = [{"head": "LT.lt", "prop": True, "text": "h : x < 10\n⊢ x + 1 < 12"},
+             {"head": "Eq", "prop": True, "text": "⊢ y = y"}]
+
+    class Checker(_StubChecker):
+        """leaves two goals; goal 0 closes with `omega`, goal 1 with `rfl` only."""
+
+        def __init__(self, left=goals, closes=None):
+            super().__init__()
+            self.left, self.tried, self.whole = left, [], []
+            self.closes = closes or {0: "omega", 1: "rfl"}
+
+        def try_aeneas(self, stmt, func, project_dir, candidate_id=None):
+            return lean.ProofResult(proved=False, method="", error="open goal", open_goals=self.left)
+
+        def try_goal(self, stmt, func, project_dir, i, n, script):
+            self.tried.append((stmt, i, n, script))
+            return (script == self.closes.get(i)), ("" if script == self.closes.get(i) else f"error: {script} failed")
+
+        def try_goals(self, stmt, func, project_dir, scripts, candidate_id=None):
+            self.whole.append(scripts)
+            return lean.ProofResult(proved=True, method="aeneas:goals", error="", proof_text="step*")
+
+    class LLM:
+        def __init__(self, answers):
+            self.answers, self.prompts = list(answers), []
+
+        def _ask(self, prompt):
+            self.prompts.append(prompt)
+            return self.answers.pop(0) if self.answers else ""
+
+    def run(answers, checker):
+        llm = LLM(answers)
+        old = callgraph.for_project
+        callgraph.for_project = lambda p: _FakeGraph()  # type: ignore[assignment]
+        try:
+            specs = synth.validate([_spec("f")], "import Aeneas\nimport C.Code.Funs\n", [], checker, llm=llm,
+                                   func_name="f", project_dir="/p", source="rust-aeneas")
+        finally:
+            callgraph.for_project = old
+        return specs, checker, llm
+
+    specs, checker, llm = run(["```lean\nomega\n```", "simp", "```lean\nrfl\n```"], Checker())
+    goal_prompts = [p for p in llm.prompts if "goal left open" in p]
+    check("each goal step* leaves gets a script of its own, tried in place with the others left as sorry, and "
+          "the proof from all of them is checked whole",
+          [(i, n, s) for _, i, n, s in checker.tried] == [(0, 2, "omega"), (1, 2, "simp"), (1, 2, "rfl")]
+          and checker.whole == [["omega", "rfl"]] and specs[0]["status"] == "proved"
+          and specs[0]["method"] == "aeneas:goals", f"{checker.tried} {checker.whole} {specs[0]}"[:400])
+    check("a goal's next round shows the goal, its script and Lean's error",
+          len(goal_prompts) == 3 and "⊢ y = y" in goal_prompts[2] and "simp" in goal_prompts[2]
+          and "error: simp failed" in goal_prompts[2] and "goal 2 of 2" in goal_prompts[2], goal_prompts[-1][-500:])
+    specs, checker, llm = run(["sorry", "omega", "rfl"], Checker())
+    check("a script with sorry never reaches Lean, and costs its round",
+          [s for _, _, _, s in checker.tried] == ["omega", "rfl"], str(checker.tried))
+    specs, checker, llm = run(["omega"] + ["simp"] * 3 + ["theorem t1_g : forall n, f (n + 1) = f (n + 1) := sorry"] + ["simp"] * 9,
+                              Checker())
+    repair = [p for p in llm.prompts if "no tactic script closed" in p]
+    check("a goal no script closes in its rounds stops the spec there: no proof is assembled",
+          not checker.whole[:1] and specs[0]["status"] == "unproved"
+          and [i for _, i, _, _ in checker.tried[:4]] == [0, 1, 1, 1], f"{checker.tried} {checker.whole}"[:300])
+    specs, checker, llm = run(["omega"], Checker(left=[goals[0], {"head": "?", "prop": False, "text": "⊢ Nat"}]))
+    check("a goal that asks for a value, not a fact, costs no script: the route itself broke",
+          not [p for p in llm.prompts if "goal left open" in p] and not checker.tried, str(checker.tried))
+
+
 def run_static_last_round():
     print("=== static: the last generation round ===")
     import synth
@@ -986,6 +1057,7 @@ if static:
     run_static_helpers()  # first: run_static replaces gate.check_candidate for the rest of the file
     run_static()
     run_static_loop_request()
+    run_static_goal_proofs()
     run_static_last_round()
 else:
     run_full()
