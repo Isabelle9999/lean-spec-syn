@@ -277,7 +277,9 @@ elab "lss_register_step " id:ident : command => do
     logWarning m!"LSS_SKIP_STEP {declName}"
 
 -- log every goal still open after step*, one LSS_GOALS warning per goal (a warning,
--- since the server drops info messages). read-only, closes nothing.
+-- since the server drops info messages), in the order the goals are in. `prop` is
+-- false for a goal that asks for a value (a binder step* never chose), not a fact:
+-- no proof of a fact closes it. read-only, closes nothing.
 open Lean Elab Tactic Meta in
 elab "lss_log_goals" : tactic => do
   for g in (<- getGoals) do
@@ -288,7 +290,8 @@ elab "lss_log_goals" : tactic => do
         | _ => "?"
       -- the goal with its hypotheses, as Lean shows it, so a run's events say what was left
       let text := (<- Lean.Meta.ppGoal g).pretty
-      let json := Lean.Json.mkObj [("head", Lean.Json.str head), ("text", Lean.Json.str text)]
+      let json := Lean.Json.mkObj [("head", Lean.Json.str head), ("text", Lean.Json.str text),
+                                   ("prop", Lean.Json.bool (<- Lean.Meta.isProp ty))]
       logWarning m!"LSS_GOALS {Lean.Json.compress json}"
 
 -- ∀-abstraction check: re-prove a

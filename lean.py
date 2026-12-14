@@ -104,6 +104,8 @@ class ProofResult:
     modular: bool | None = None
     needs_callee_body: list = field(default_factory=list)  # callees the proof looks inside
     blamed_callees: list = field(default_factory=list)  # on failure: callees whose spec is too weak
+    # rust units, on failure: the goals step* left, in their order ({"head", "prop", "text"})
+    open_goals: list = field(default_factory=list)
 
 @dataclass
 class PBTResult:
@@ -1143,7 +1145,7 @@ class LeanChecker:
         # before its target, so a long goal keeps its end: the target and the nearest hypotheses
         left = goals[0].get("text", "") if goals else ""
         error = ("open goal: " + (left if len(left) <= 1200 else "…" + left[-1200:])) if goals else combined.strip()[:200]
-        return ProofResult(proved=False, method="", error=error, blamed_callees=blamed)
+        return ProofResult(proved=False, method="", error=error, blamed_callees=blamed, open_goals=goals)
 
     @events.layer("aeneas")
     def try_aeneas_own(self, candidate_stmt, func_name, rust_project_dir, candidate_id=None):

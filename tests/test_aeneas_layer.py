@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import sys
@@ -539,6 +540,15 @@ theorem open_goal_demo : {ORDER_PAIR_GOAL} := by
   all_goals sorry
 """)
     check("open goal logged with a head symbol", "LSS_GOALS " in (r.stderr or "") and '"head"' in (r.stderr or ""),
+          (r.stderr or "")[:300])
+    r = run("a goal that asks for a value", """
+theorem t_data_goal : ∃ n : Nat, n = n := by
+  refine ⟨?_, ?_⟩
+  lss_log_goals
+  all_goals sorry
+""")
+    flags = sorted(json.loads(m.group(1)).get("prop") for m in re.finditer(r"LSS_GOALS (\{[^\n]*\})", r.stderr or ""))
+    check("a logged goal says whether it is a fact to prove or a value to choose", flags == [False, True],
           (r.stderr or "")[:300])
 
     # three-deep call chain through the growing env: chainB (middle) needs swap's

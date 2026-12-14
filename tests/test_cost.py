@@ -388,6 +388,8 @@ def run_static_attempts():
     check("a failed proof reports the goal left, not the last closer's error",
           not pr.proved and pr.error.startswith("open goal: h : i < l.length\n⊢ (x :: l)[i] = y") and "grind" not in pr.error,
           pr.error)
+    check("a failed proof carries the goals step* left, in their order, for a proof of each",
+          pr.open_goals == [json.loads(goal)], str(pr.open_goals))
     long_goal = json.dumps({"head": "Aeneas.Std.WP.spec",
                             "text": "\n".join(f"h{i} : i < l.length + {i}" for i in range(200)) + "\n⊢ (x :: l)[i] = y"})
     pr, _ = run(lambda code: f"warning: LSS_GOALS {long_goal}\n" + _verdict_line("_aeneas_a", False, "elab"), _UnitGraph())
