@@ -479,6 +479,46 @@ def run_static_attempts():
           admit and "attribute [-step]" not in admit and state["admitted"][-1][1] == stmt, admit[:300])
 
 
+def run_static_goal_proof():
+    print("=== static: one goal's proof in place, and the proof from one per goal ===")
+    import lean
+    import lean_server
+    import lss_config
+    import callgraph
+
+    def run(reply, call):
+        checker = lean.LeanChecker()
+        state = {"ok": True, "env": 3, "admitted": [], "active": {}, "restarts": 0}
+        setattr(checker, "_aeneas_env_for", lambda project_dir: state)
+        fake = FakeServer(reply)
+        with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: _UnitGraph()),
+                   (lss_config, "proof_cfg", _proof_cfg(rust_hammer=False))):
+            out = call(checker)
+        return out, [x["code"].replace("\\n", "\n") for x in fake.sent], state
+
+    (closed, err), sent, _ = run(lambda code: "", lambda c: c.try_goal("stmt", "f", "/crate", 1, 3, "simp\nomega"))
+    check("a goal's script is tried as its bullet after step*, the others sorry, in the goals' order",
+          closed and not err and sent and "unfold f\n  step*\n  · sorry\n  · simp\n    omega\n  · sorry" in sent[0]
+          and "lss_check_proof" not in sent[0], (sent or [""])[0][-300:])
+    (closed, err), _, _ = run(lambda code: ":9:4: error: unsolved goals\n⊢ x < 3",
+                              lambda c: c.try_goal("stmt", "f", "/crate", 0, 1, "simp"))
+    check("a script Lean rejects is not closed, and Lean's error comes back", not closed and "unsolved goals" in err, err)
+
+    def wins(code):
+        if "name:lss_admitted_0 " in code:
+            return _verdict_line("lss_admitted_0", True)
+        return _verdict_line("_aeneas_goals", True)
+    pr, sent, state = run(wins, lambda c: c.try_goals("stmt", "f", "/crate", ["omega", "rfl"]))
+    whole = next((s for s in sent if "name:_aeneas_goals" in s), "")
+    check("the proof from one script per goal is checked whole by the kernel and the axiom audit, and admitted",
+          pr.proved and pr.method == "aeneas:goals" and "step*\n  · omega\n  · rfl" in whole
+          and "sorry" not in whole and [a[0] for a in state["admitted"]] == ["lss_admitted_0"], f"{pr} {whole[-200:]}")
+    pr, _, state = run(lambda code: _verdict_line("_aeneas_goals", False, "axioms"),
+                       lambda c: c.try_goals("stmt", "f", "/crate", ["omega"]))
+    check("a whole proof the check rejects is not proved and admits nothing", not pr.proved and not state["admitted"],
+          str(pr))
+
+
 def run_static_loop():
     print("=== static: a loop spec from a measure and an invariant ===")
     import lean
@@ -1322,6 +1362,7 @@ if static:
     run_static_routing()
     run_static_hammer_closer()
     run_static_attempts()
+    run_static_goal_proof()
     run_static_loop()
     run_static_rec_loop()
     run_static_budgets()

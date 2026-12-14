@@ -1147,6 +1147,47 @@ class LeanChecker:
         error = ("open goal: " + (left if len(left) <= 1200 else "…" + left[-1200:])) if goals else combined.strip()[:200]
         return ProofResult(proved=False, method="", error=error, blamed_callees=blamed, open_goals=goals)
 
+    def _goal_proof(self, candidate_stmt, func_name, rust_project_dir, scripts, label, check):
+        """try_aeneas's step*, then one bullet per goal it leaves, in their order: that
+        goal's script, or sorry where `scripts` has None. check=False: only whether Lean
+        accepts the bullets (sorry allowed), as (accepted, Lean's errors); check=True: the
+        whole proof through lss_check_proof (kernel and axioms), as a ProofResult."""
+        state = self._aeneas_env_for(rust_project_dir)
+        if not state["ok"]:
+            return (False, state["error"]) if not check else ProofResult(proved=False, method="", error=state["error"])
+        g = _callgraph.for_project(rust_project_dir)
+        unit = func_name if func_name in g.names else f"{g.crate}.{func_name}"
+        start = f"lss_spec_form\n  try subst_vars\n  unfold {func_name}"
+        tactic = f"{start}\n  step*" + "".join(
+            "\n  · " + ("sorry" if s is None else s.strip().replace("\n", "\n    ")) for s in scripts)
+        heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
+        server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
+        theorem = f"theorem _aeneas_{label} : {candidate_stmt} := by\n  {tactic}"
+        text = proof_check_call(theorem, f"_aeneas_{label}", heartbeats) if check else \
+            f"set_option maxHeartbeats {heartbeats} in\n{theorem}"
+        r = server.check(self._own_step(state, unit, start)[0] + text, timeout=120, env=state["env"])
+        self.lean_calls += 1
+        out = (r.stdout or "") + (r.stderr or "")
+        if not check:  # Lean's whole error messages: they are what the next round is shown
+            errs = [m.get("text", "") for m in (r.messages or []) if m.get("severity") == "error"] or _errors(out)
+            return (not errs and not r.timed_out), ("\n".join(errs) or ("timeout" if r.timed_out else ""))
+        v = parse_proof_verdicts(out).get(f"_aeneas_{label}")
+        if v and v.get("ok"):
+            return self._aeneas_proved(rust_project_dir, g, unit, candidate_stmt, label, tactic, v)
+        return ProofResult(proved=False, method="", error=((v or {}).get("detail") or out.strip())[:600])
+
+    def try_goal(self, candidate_stmt, func_name, rust_project_dir, i, n, script):
+        """does `script` close goal i of the n step* leaves (the others left as sorry)?
+        (closed, Lean's errors)"""
+        return self._goal_proof(candidate_stmt, func_name, rust_project_dir,
+                                [script if j == i else None for j in range(n)], "goal", check=False)
+
+    @events.layer("aeneas")
+    def try_goals(self, candidate_stmt, func_name, rust_project_dir, scripts, candidate_id=None):
+        """the proof from one script per goal step* leaves, checked whole: kernel, axioms,
+        and admitted as any aeneas-layer proof."""
+        return self._goal_proof(candidate_stmt, func_name, rust_project_dir, scripts, "goals", check=True)
+
     @events.layer("aeneas")
     def try_aeneas_own(self, candidate_stmt, func_name, rust_project_dir, candidate_id=None):
         """a spec of a function that already has a proved spec, from that spec: no
