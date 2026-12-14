@@ -1793,6 +1793,27 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                     # the general layers below are built for pure Lean code: on the SymCrypt
                     # pilot they proved 1 of 169 Rust specs in 1,312 Lean calls (3,000 s),
                     # the Aeneas layer the other 168, so a Rust spec stops here
+                    if stuck and llm and not spec.get("_g_repaired"):
+                        # a goal no script closed: often a statement too weak to prove as it
+                        # stands (a loop's spec that does not carry through every iteration, a
+                        # precondition it lacks, a callee fact its spec does not give). the
+                        # statement's writer sees where the proof stops, once, and its fix is
+                        # a new candidate through every gate
+                        fixed = llm._ask(
+                            f"This Lean 4 theorem about a Rust function (translated by Aeneas) is not proved:\n"
+                            f"  theorem {spec['name']} : {spec['stmt']}\n\n"
+                            f"The proof stops at this goal, which no tactic script closed:\n{stuck[-3000:]}\n\n"
+                            f"Function it is about:\n{func_source if func_source else lean_code}\n\n"
+                            "The goal may be false as the theorem stands: a loop's spec that does not carry through "
+                            "every iteration, a precondition the theorem lacks, or a fact about a callee its spec "
+                            "does not give. Fix the statement so it is true, provable, and still says what the "
+                            "function computes.\n"
+                            "Return ONLY the fixed theorem line: theorem name : fixed_statement := sorry")
+                        fm = theorems(fixed)
+                        if fm:
+                            specs.append({"name": spec["name"] + "_g", "stmt": fm[0][1],
+                                          "preamble": spec.get("preamble", ""), "helpers": spec.get("helpers", ""),
+                                          "_g_repaired": True})
                     if verbose:
                         print(f"  [g4] {spec['name']}: the Aeneas layer failed, unproved")
                     spec["status"] = "unproved"

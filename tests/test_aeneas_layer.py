@@ -893,6 +893,9 @@ def run_static_goal_proofs():
     check("a goal no script closes in its rounds stops the spec there: no proof is assembled",
           not checker.whole[:1] and specs[0]["status"] == "unproved"
           and [i for _, i, _, _ in checker.tried[:4]] == [0, 1, 1, 1], f"{checker.tried} {checker.whole}"[:300])
+    check("the goal it stopped at goes back to the statement's writer once, and the fix is a new candidate",
+          len(repair) == 1 and "⊢ y = y" in repair[0] and [s["name"] for s in specs] == ["t1", "t1_g"]
+          and specs[1].get("_g_repaired"), f"{[s['name'] for s in specs]} {len(repair)}")
     specs, checker, llm = run(["omega"], Checker(left=[goals[0], {"head": "?", "prop": False, "text": "⊢ Nat"}]))
     check("a goal that asks for a value, not a fact, costs no script: the route itself broke",
           not [p for p in llm.prompts if "goal left open" in p] and not checker.tried, str(checker.tried))
