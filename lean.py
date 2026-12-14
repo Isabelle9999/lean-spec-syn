@@ -279,6 +279,8 @@ AENEAS_CLOSE = ("all_goals (try simp)\n  all_goals (try simp_lists [*])\n  "
 AENEAS_SPLIT = "\n  all_goals (try split)\n  all_goals (try step*)" * 2
 # a crate constant that is a scalar value (`def mlkem.ntt.Q : Std.U32 := 3329#u32`), as
 # Aeneas writes it (irreducible): its type, then its literal
+# an enum Aeneas gives a discriminant, `@[discriminant isize [1,2,3]]` above `inductive E where`
+_DISCRIMINANT = re.compile(r"^@\[discriminant\b[^\n]*\n\s*inductive\s+([\w.]+)", re.MULTILINE)
 _SCALAR_CONST = re.compile(r"\bdef\s+([\w.]+)\s*:\s*Std\.[UI](?:8|16|32|64|128|size)\s*:=\s*(-?\d+)#[ui]\w+\s*$")
 
 
@@ -290,13 +292,21 @@ def constant_val_lemmas(g):
     Properties/MLKEM/Basic/Params.lean). kernel-checked like any theorem. it replaces
     `simp only [global_simps] at *`, which unfolds every global of the crate (its 256-entry
     tables too) and hit Lean's recursion limit in 54 of the SymCrypt pilot's attempts: a
-    limit `try` does not catch, so the whole attempt failed."""
+    limit `try` does not catch, so the whole attempt failed.
+
+    also each enum's discriminant, by the same guidance: Aeneas generates E.read_discriminant
+    as a plain match with no simp lemma (Data/Discriminant.lean), so after cases_type* the
+    goal `decide (A.read_discriminant = B.read_discriminant) = true ↔ A = B` of a derived
+    PartialEq (SymCrypt's Params.eq) had nothing to close it with. by its full name: the
+    crate declares its types inside its namespace, which is not open where these are added."""
     out = []
     for n in sorted(g.names):
         m = g.is_constant(n) and _SCALAR_CONST.search(" ".join((g.def_text(n) or "").split()))
         if m:
             out.append(f"@[simp, scalar_tac_simps, agrind =, grind =] theorem lss_val_{len(out)} : "
                        f"{n}.val = {m.group(2)} := by unfold {n}; rfl")
+    out += [f"attribute [simp, scalar_tac_simps] {g.crate + '.' if g.crate else ''}{e}.read_discriminant"
+            for e in sorted(_DISCRIMINANT.findall(g.crate_text))]
     return "\n".join(out)
 
 
@@ -865,7 +875,7 @@ class LeanChecker:
             if r.rc == 0 and r.new_env is not None and not errs:
                 env = r.new_env
             else:
-                print(f"  constant value lemma left out: {ln[ln.find(' theorem ') + 9:][:120]}: {(errs or ['?'])[0][:120]}")
+                print(f"  crate fact left out: {ln[:140]}: {(errs or ['?'])[0][:120]}")
         return env
 
     def _aeneas_env_for(self, project_dir):

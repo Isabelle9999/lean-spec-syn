@@ -23,6 +23,103 @@ theorem lss_and_le_right (x y : Nat) : x &&& y ≤ y := Nat.and_le_right
 theorem lss_and_le_left (x y : Nat) : x &&& y ≤ x := by
   rw [Nat.land_comm]; exact Nat.and_le_right
 
+-- the value of Rust's byte conversions, from_le_bytes and to_le_bytes. Aeneas states
+-- them on bits only (Data/BitVec.lean: fromLEBytes_getElem!, getElem!_toLEBytes,
+-- fromLEBytes_toLEBytes), so a spec about a number read from or written to bytes
+-- (SymCrypt's load_u16_le: `↑r = ↑pb_src[off]! + 256 * ↑pb_src[off + 1]!`) had no fact
+-- to close with. these are those facts on values, proved by the kernel alone (no
+-- bv_decide, no native_decide) from Aeneas's bit lemmas and Lean's own Nat lemmas, and
+-- marked as Aeneas marks its value lemmas, @[simp, scalar_tac_simps]. U128's 16-byte
+-- case split runs past Lean's time limit, so U128 is left out.
+
+-- the little-endian value of a byte list
+def lss_le_value : List (BitVec 8) → Nat
+  | [] => 0
+  | b :: l => b.toNat + 256 * lss_le_value l
+
+-- BitVec.fromLEBytes (b :: l) puts b in the low byte and the rest above it: the two do
+-- not overlap, so their `|||` is their sum (Nat.shiftLeft_add_eq_or_of_lt)
+theorem lss_fromLEBytes_toNat : ∀ (l : List (BitVec 8)), (BitVec.fromLEBytes l).toNat = lss_le_value l
+  | [] => by simp [BitVec.fromLEBytes, lss_le_value]
+  | b :: l => by
+    have ih := lss_fromLEBytes_toNat l
+    have hr : (BitVec.fromLEBytes l).toNat < 2 ^ (8 * l.length) := (BitVec.fromLEBytes l).isLt
+    have hb : b.toNat < 2 ^ 8 := b.isLt
+    have hlen : 8 * (b :: l).length = 8 * l.length + 8 := by simp; omega
+    have h1 : b.toNat < 2 ^ (8 * (b :: l).length) :=
+      Nat.lt_of_lt_of_le hb (Nat.pow_le_pow_right (by decide) (by omega))
+    have h2 : (BitVec.fromLEBytes l).toNat < 2 ^ (8 * (b :: l).length) :=
+      Nat.lt_of_lt_of_le hr (Nat.pow_le_pow_right (by decide) (by omega))
+    have h3 : (BitVec.fromLEBytes l).toNat * 2 ^ 8 < 2 ^ (8 * (b :: l).length) := by
+      rw [hlen, Nat.pow_add]; exact Nat.mul_lt_mul_of_pos_right hr (by decide)
+    simp only [BitVec.fromLEBytes, BitVec.toNat_or, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth,
+      Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2, Nat.shiftLeft_eq, Nat.mod_eq_of_lt h3]
+    rw [Nat.or_comm, ← Nat.shiftLeft_eq, ← Nat.shiftLeft_add_eq_or_of_lt hb, Nat.shiftLeft_eq, ih, lss_le_value]
+    ring
+
+-- from_le_bytes on an array of 2, 4 or 8 bytes, byte by byte. `unfold`, not `simp`, opens
+-- UScalar.val: simp loops between UScalar.val and UScalar.bv_toNat
+open Aeneas.Std in
+@[simp, scalar_tac_simps]
+theorem lss_U16_from_le_bytes_val (a : Array U8 2#usize) :
+    (core.num.U16.from_le_bytes a).val = a.val[0]!.val + 256 * a.val[1]!.val := by
+  obtain ⟨l, hl⟩ := a
+  rcases l with _ | ⟨x0, _ | ⟨x1, _ | ⟨x2, l⟩⟩⟩ <;> simp at hl
+  unfold core.num.U16.from_le_bytes UScalar.val
+  simp only [BitVec.toNat_cast, lss_fromLEBytes_toNat]
+  simp [lss_le_value]
+  try ring
+
+open Aeneas.Std in
+@[simp, scalar_tac_simps]
+theorem lss_U32_from_le_bytes_val (a : Array U8 4#usize) :
+    (core.num.U32.from_le_bytes a).val = a.val[0]!.val + 256 * a.val[1]!.val + 65536 * a.val[2]!.val + 16777216 * a.val[3]!.val := by
+  obtain ⟨l, hl⟩ := a
+  rcases l with _ | ⟨x0, _ | ⟨x1, _ | ⟨x2, _ | ⟨x3, _ | ⟨x4, l⟩⟩⟩⟩⟩ <;> simp at hl
+  unfold core.num.U32.from_le_bytes UScalar.val
+  simp only [BitVec.toNat_cast, lss_fromLEBytes_toNat]
+  simp [lss_le_value]
+  try ring
+
+open Aeneas.Std in
+@[simp, scalar_tac_simps]
+theorem lss_U64_from_le_bytes_val (a : Array U8 8#usize) :
+    (core.num.U64.from_le_bytes a).val = a.val[0]!.val + 256 * a.val[1]!.val + 65536 * a.val[2]!.val + 16777216 * a.val[3]!.val + 4294967296 * a.val[4]!.val + 1099511627776 * a.val[5]!.val + 281474976710656 * a.val[6]!.val + 72057594037927936 * a.val[7]!.val := by
+  obtain ⟨l, hl⟩ := a
+  rcases l with _ | ⟨x0, _ | ⟨x1, _ | ⟨x2, _ | ⟨x3, _ | ⟨x4, _ | ⟨x5, _ | ⟨x6, _ | ⟨x7, _ | ⟨x8, l⟩⟩⟩⟩⟩⟩⟩⟩⟩ <;> simp at hl
+  unfold core.num.U64.from_le_bytes UScalar.val
+  simp only [BitVec.toNat_cast, lss_fromLEBytes_toNat]
+  simp [lss_le_value]
+  try ring
+
+-- byte i of b.toLEBytes, as a number: bit j of it is bit 8 * i + j of b
+-- (BitVec.getElem!_toLEBytes), and nothing from bit 8 up
+theorem lss_toLEBytes_getElem!_toNat {w : Nat} (b : BitVec w) (i : Nat) :
+    (b.toLEBytes[i]!).toNat = b.toNat / 2 ^ (8 * i) % 2 ^ 8 := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  rw [Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow]
+  by_cases hj : j < 8
+  · have h := BitVec.getElem!_toLEBytes b i j hj
+    simp only [BitVec.getElem!_eq_testBit_toNat] at h
+    rw [h, show j + 8 * i = 8 * i + j by omega]
+    simp [hj]
+  · have hlt : (b.toLEBytes[i]!).toNat < 2 ^ j :=
+      Nat.lt_of_lt_of_le (b.toLEBytes[i]!).isLt (Nat.pow_le_pow_right (by decide) (by omega))
+    rw [Nat.testBit_lt_two_pow hlt]
+    simp [hj]
+
+-- byte i of to_le_bytes x, in the form Aeneas's to_le_bytes spec gives it
+-- (Std/Scalar/CoreConvertNum.lean: `y.val = x.bv.toLEBytes.map UScalar.mk`)
+open Aeneas.Std in
+@[simp, scalar_tac_simps]
+theorem lss_to_le_bytes_getElem!_val {ty : UScalarTy} (x : UScalar ty) (i : Nat) (hi : i < x.bv.toLEBytes.length) :
+    ((x.bv.toLEBytes.map (@UScalar.mk UScalarTy.U8))[i]!).val = x.val / 2 ^ (8 * i) % 256 := by
+  have h := lss_toLEBytes_getElem!_toNat x.bv i
+  simp only [List.getElem!_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hi,
+    Option.map_some, Option.getD_some] at h ⊢
+  exact h
+
 -- spec m (· = e) -> m = ok e : turns an equation goal into spec form for lss_spec_form.
 theorem lss_spec_eq {a} {m : Aeneas.Std.Result a} {e : a}
     (h : Aeneas.Std.WP.spec m (· = e)) : m = Aeneas.Std.Result.ok e := by

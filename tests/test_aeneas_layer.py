@@ -268,6 +268,40 @@ theorem t_product (a b : Aeneas.Std.U32) (ha : a.val < 3329) (hb : b.val ≤ 655
     check("a masked value's bound reaches scalar_tac, and +nonLin bounds a product of two bounded values",
           r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or "")), ((r.stdout or "") + (r.stderr or ""))[:400])
 
+    # the value of a number read from bytes, closed by simp alone (the facts are simp
+    # lemmas), and every byte-value fact proved by the kernel alone
+    facts = ["lss_fromLEBytes_toNat", "lss_U16_from_le_bytes_val", "lss_U32_from_le_bytes_val",
+             "lss_U64_from_le_bytes_val", "lss_toLEBytes_getElem!_toNat", "lss_to_le_bytes_getElem!_val"]
+    r = run("byte values", """
+theorem t_le16 (a : Aeneas.Std.Array Aeneas.Std.U8 2#usize) :
+    (Aeneas.Std.core.num.U16.from_le_bytes a).val = a.val[0]!.val + 256 * a.val[1]!.val := by
+  simp
+""" + "\n".join(f"#print axioms {n}" for n in facts))
+    out = (r.stdout or "") + (r.stderr or "")
+    info = "\n".join(m["text"] for m in (r.messages or []) if m.get("severity") == "info")  # #print axioms
+    axioms = re.findall(r"'(?:[\w.]+\.)?(lss_\w+!?\w*)' depends on axioms: \[([^\]]*)\]", info)
+    check("a number read from bytes has its value by simp, and each byte-value fact is proved by the kernel "
+          "alone (no sorry, no native code)",
+          r.rc == 0 and not lean._errors(out) and sorted(n for n, _ in axioms) == sorted(facts)
+          and all(set(a.split(", ")) <= {"propext", "Classical.choice", "Quot.sound"} for _, a in axioms),
+          (out + info)[:600])
+
+    # a derived PartialEq on an enum, as Aeneas translates it: equal discriminants iff equal
+    # values. split into cases it closes once the discriminant is a simp fact (the crate
+    # fact lean.constant_val_lemmas makes for it), and not without
+    enum = ("@[discriminant isize [1,2]]\ninductive t_enum.E where\n| A : t_enum.E\n| B : t_enum.E\n\n")
+
+    class _EnumGraph:
+        names, crate_text, crate = set(), enum, ""  # declared outside any namespace
+    eq = ("theorem t_disc (x y : t_enum.E) : decide (x.read_discriminant = y.read_discriminant) = true ↔ x = y := by\n"
+          f"  cases x <;> cases y\n  {lean.AENEAS_CLOSE}\n")
+    r = run("discriminant", enum + lean.constant_val_lemmas(_EnumGraph()) + "\n" + eq)
+    r0 = run("no discriminant fact", enum + eq)
+    check("an enum's derived equality closes once its discriminant is a simp fact, and not without",
+          r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or ""))
+          and lean._errors((r0.stdout or "") + (r0.stderr or "")),
+          ((r.stdout or "") + (r.stderr or ""))[:400] + " | " + ((r0.stdout or "") + (r0.stderr or ""))[:200])
+
     for label, stmt in (("equation", SWAP_EQ), ("exists", SWAP_EX), ("exists-true", SWAP_EX_TRUE),
                         ("forall-arrow", SWAP_FORALL)):
         r = run(label, f"theorem t_{label.replace('-', '_')} : {stmt} := by\n"
