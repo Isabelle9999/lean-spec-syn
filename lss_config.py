@@ -69,7 +69,8 @@ def server_cfg():
 def proof_cfg():
     defaults = {"aeneas_layer": True, "aeneas_heartbeats": 200000,
                 "premise_selector": "local", "rust_hammer": False,
-                "hammer_heartbeats": 1000000, "split_seconds": 180, "tactic_heartbeats": 200000}
+                "hammer_heartbeats": 1000000, "split_seconds": 180, "tactic_heartbeats": 200000,
+                "goal_rounds": 3}
     p = _cfg().get("proof", {})
     return {k: p.get(k, v) for k, v in defaults.items()}
 
