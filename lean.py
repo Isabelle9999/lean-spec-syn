@@ -114,6 +114,16 @@ class PBTResult:
     message: str
 
 _lean_call_count = 0
+# seconds this process spent building crate envs and replaying their specs into them,
+# a restart's rebuild included: run._with_timeout adds them to the running function's
+# time, so a rebuild it did not cause does not cost it its attempts
+_env_seconds = 0.0
+_env_since = None  # when the build or replay under way began
+
+
+def env_seconds():
+    return _env_seconds + (time.monotonic() - _env_since if _env_since is not None else 0.0)
+
 
 _PROJECT_DIR = _lss_config.default_project_dir()
 def get_lean_calls():
@@ -887,15 +897,19 @@ class LeanChecker:
     def _aeneas_env_for(self, project_dir):
         """the crate's current env, rebuilding (and replaying admitted specs, in
         proof order, callees-first) if the server restarted since it was built."""
+        global _env_seconds, _env_since
         aeneas_dir = _lss_config.project_dir("aeneas")
         server = _lean_server.get_server(aeneas_dir)
         state = self._aeneas_env.get(project_dir)
-        if state is None:
-            state = self._aeneas_build_env(project_dir)
-            if state["ok"]:
-                self._replay_journal(project_dir, state)
+        if state is not None and state["restarts"] == server.restarts():
             return state
-        if state["restarts"] != server.restarts():
+        t0 = _env_since = time.monotonic()
+        try:
+            if state is None:
+                state = self._aeneas_build_env(project_dir)
+                if state["ok"]:
+                    self._replay_journal(project_dir, state)
+                return state
             admitted, helpers = state["admitted"], state.get("helpers", {})
             state = self._aeneas_build_env(project_dir)
             if state["ok"]:
@@ -903,7 +917,9 @@ class LeanChecker:
                     self.ensure_helpers(project_dir, "\n\n".join(helpers.values()), state, record=False)
                 for name, stmt, tactic, unit in admitted:
                     self._aeneas_admit(project_dir, state, name, stmt, tactic, unit, record=False)
-        return state
+            return state
+        finally:
+            _env_seconds, _env_since = _env_seconds + time.monotonic() - t0, None
 
     def _replay_journal(self, project_dir, state):
         """a fresh env of a crate whose run an earlier process began: define its helpers

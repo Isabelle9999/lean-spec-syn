@@ -97,6 +97,29 @@ def run_static_cancel():
     time.sleep(0.05)
     check("and its thread is gone", threading.active_count() <= before, str(threading.active_count()))
 
+    import lean
+
+    class _Server:
+        def restarts(self):
+            return 0
+
+    checker = lean.LeanChecker()
+    setattr(checker, "_aeneas_build_env", lambda project_dir: time.sleep(0.3) or {"ok": False, "error": "x"})
+
+    def rebuilt():  # 0.3 s building the crate env, then 0.1 s of its own
+        checker._aeneas_env_for("/crate")
+        time.sleep(0.1)
+        return "done"
+    get_server, lean_server.get_server = lean_server.get_server, lambda *a, **k: _Server()
+    try:
+        res = run._with_timeout(rebuilt, 0.25)
+    finally:
+        lean_server.get_server = get_server
+    check("a function's time does not count the seconds spent rebuilding the crate env: 0.1 s of its own "
+          "fits its 0.25 s after a 0.3 s rebuild", res == ("done", False), str(res))
+    res = run._with_timeout(lambda: time.sleep(0.4) or "late", 0.25)
+    check("and a function past its time with no rebuild still times out", res == (None, True), str(res))
+
     sent = []
 
     class _Messages:

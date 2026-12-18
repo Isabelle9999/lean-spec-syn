@@ -11,6 +11,7 @@ from pathlib import Path
 import lss_config as _lss_config
 
 from lean import LeanChecker, Cache, CrateEnvUnavailable, get_lean_calls, crate_env_error
+from lean import env_seconds as _lean_env_seconds
 import lean_server as _lean_server
 from synth import LLMClient, synthesize, _func_name, get_llm_calls
 import events
@@ -88,7 +89,14 @@ def _with_timeout(fn, timeout):
     t = threading.Thread(target=lambda: ctx.run(worker), daemon=True)
     t.start()
 
-    finished = done.wait(timeout=timeout)
+    # the function's time does not include building the crate env or replaying specs into
+    # it (lean.env_seconds): a rebuild after a Lean call ran past its limit took 264 s of a
+    # loop's 1800, twice, and left it time for one candidate
+    env0, deadline = _lean_env_seconds(), time.monotonic() + timeout
+    while not done.wait(timeout=max(0.0, min(5.0, deadline + _lean_env_seconds() - env0 - time.monotonic()))):
+        if time.monotonic() >= deadline + _lean_env_seconds() - env0:
+            break
+    finished = done.is_set()
 
     if not finished:
         # stop the function before the next one starts: a thread left running would share
