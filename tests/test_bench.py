@@ -905,16 +905,17 @@ def run_static_full_run():
     try:
         events.configure(1, {})
         proved = {"stmt": "f x ⦃ r => r = x ⦄", "proof": "unfold f; step*", "axioms": ["propext", "Quot.sound"],
-                  "bounded": {"status": "pass", "rules_out_wrong": True}}
+                  "bounded": {"status": "pass", "rules_out_wrong": True, "negatives": [5, 6]}}
         synth._verdict(proved, status="proved", method="aeneas:a")
         synth._verdict({"stmt": "g x ⦃ r => r = x ⦄", "proof": "stale"}, status="unproved", method="")
         evs = [e for e in _read_events(events.log_path()) if e["kind"] == "verdict"]
     finally:
         os.chdir(old_cwd)
-    check("a proved verdict records its proof, the axioms the kernel found and whether it rules out a wrong "
-          "result; any other verdict none of them",
+    check("a proved verdict records its proof, the axioms the kernel found, whether it rules out a wrong "
+          "result and the negative tests it rejects; any other verdict none of them",
           evs[0].get("proof") == "unfold f; step*" and evs[0].get("axioms") == ["propext", "Quot.sound"]
-          and evs[0].get("rules_out_wrong") is True and "rules_out_wrong" not in evs[1]
+          and evs[0].get("rules_out_wrong") is True and evs[0].get("negatives") == [5, 6]
+          and "rules_out_wrong" not in evs[1] and "negatives" not in evs[1]
           and "proof" not in evs[1] and "axioms" not in evs[1], str(evs))
 
 

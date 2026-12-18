@@ -1043,6 +1043,7 @@ def _verdict(lean, stmt, unit, project_dir, seed):
     claims_success = discard > 0 or any(r["outcome"] in ("fail", "div") for r in outs)
     checked = 0
     rejects = False
+    rejected = tried = 0  # negative tests: wrong outputs the postcondition rejects, of those tried
     # the smallest, a middle and the largest input that fit (rows run smallest first): a
     # spec that says nothing on small inputs only is not called vacuous
     probe = sorted({fit[k * (len(fit) - 1) // (PERTURB_ROWS - 1)] for k in range(PERTURB_ROWS)}) if fit else []
@@ -1054,9 +1055,9 @@ def _verdict(lean, stmt, unit, project_dir, seed):
         if got is None:
             continue
         checked += 1
-        if "violates" in got:
-            rejects = True
-            break
+        tried += len(got)
+        rejected += got.count("violates")
+        rejects = rejects or "violates" in got
     # an output type with one value (Unit) has no wrong output to try, and accepting every
     # output costs such a statement nothing; one whose wrong outputs could not be tried
     # (a function in the output, a perturbed output Lean could not read) is a pass that
@@ -1069,6 +1070,10 @@ def _verdict(lean, stmt, unit, project_dir, seed):
     # proved specs all accept every wrong output tried (r.val = r.val, a bound the type
     # gives, True) apart, since such a spec says only that the call succeeds
     verdict["rules_out_wrong"] = rejects if checked else None
+    # the share of negative tests (an input with an output the function does not give) the
+    # postcondition rejects, SpecRL's completeness: every wrong output of every probed row is
+    # tried, so the share is over all of them, not up to the first rejection
+    verdict["negatives"] = [rejected, tried] if tried else None
     if checked and not rejects and not claims_success:
         verdict.update(status="vacuous",
                        feedback="The statement holds for every output tried, including wrong ones, "

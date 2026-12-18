@@ -1414,6 +1414,7 @@ def _verdict(spec, **fields):
     if fields.get("status") == "proved":
         fields = {"axioms": spec.get("axioms", []), "proof": spec.get("proof", ""),
                   "rules_out_wrong": (spec.get("bounded") or {}).get("rules_out_wrong"),
+                  "negatives": (spec.get("bounded") or {}).get("negatives"),
                   "narrow": (spec.get("bounded") or {}).get("warning") == "narrow", **fields}
     events.emit("verdict", stmt=spec["stmt"], **fields)
 
