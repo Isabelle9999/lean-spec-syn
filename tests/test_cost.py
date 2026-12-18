@@ -434,6 +434,8 @@ def run_static_attempts():
           "unfold f\n  step*\n  all_goals (try split)" in q_part and "global_simps" not in code
           and "| (scalar_tac +nonLin; done) | (agrind; done)" in q_part
           and "Aeneas.Std.UScalar.eq_equiv" in q_part and "(agrind; done) | grind" in q_part, q_part[:400])
+    check("branches are split and stepped four times, enough for three `!=` in a row, each with its `if`",
+          q_part.count("all_goals (try split)\n  all_goals (try step*)") == 4, q_part[:600])
     check("callees with no spec of their own are opened with the function, enum arguments split",
           "unfold f C.g\n  all_goals (try cases_type* C.Mode)\n  all_goals (try step*)" in u_part, u_part[:300])
     check("a recursive callee, one with a proved spec, one with no code and a type that is not an enum are left alone",

@@ -277,8 +277,12 @@ HAMMER = "hammer { disableGrind := true }"
 AENEAS_CLOSE = ("all_goals (try simp)\n  all_goals (try simp_lists [*])\n  "
                 "all_goals first | (simp_all; done) | (simp_all <;> scalar_tac; done) | (scalar_tac +nonLin; done) "
                 "| (agrind; done) | grind")
-# a step* left at a branch splits it and steps on, twice (an `if` inside a do block)
-AENEAS_SPLIT = "\n  all_goals (try split)\n  all_goals (try step*)" * 2
+# a step* left at a branch splits it and steps on, four times: each `!=` on a type with a
+# derived PartialEq uses Rust's default `ne`, whose Aeneas spec leaves its `eq` as a goal
+# that the next step* closes, then the `if` on its result needs a split. three such
+# comparisons in a row (a function picking among three parameter sets) took four rounds
+# to prove all five of their candidate specs; two left the third `if` open
+AENEAS_SPLIT = "\n  all_goals (try split)\n  all_goals (try step*)" * 4
 # a crate constant that is a scalar value (`def mlkem.ntt.Q : Std.U32 := 3329#u32`), as
 # Aeneas writes it (irreducible): its type, then its literal
 # an enum Aeneas gives a discriminant, `@[discriminant isize [1,2,3]]` above `inductive E where`
