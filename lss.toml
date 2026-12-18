@@ -29,6 +29,12 @@ lake_timeout = 120
 env_cache_cap = 8
 max_restarts = 20
 hammer_timeout = 90
+# every seconds limit above, and every one a Lean call is given, is multiplied by this.
+# a proof is bounded by its heartbeats ([proof]), which count work done, so the seconds
+# limit is only a backstop for what heartbeats do not bound. it must hold on a loaded
+# machine: with two processes at once, an Aeneas batch that took 52 s alone took up to
+# 349 s against its 210 s limit, and a 90 s journal replay timed out
+timeout_scale = 3
 # RLIMIT_DATA/RLIMIT_AS count reserved/mapped address space, not real use, and Lean
 # reserves enough of that per thread to make both useless as a cap. a cgroup v2
 # cap (memory.max) counts real use, but that includes page cache (mmapped .olean

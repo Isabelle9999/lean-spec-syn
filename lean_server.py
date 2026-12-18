@@ -519,12 +519,15 @@ class LeanServer:
         if workers != 1:
             raise ValueError(f"workers must be 1, got {workers}")
         self._dir = project_dir
-        self._lake_timeout = cfg.get("lake_timeout", 120)
+        # every seconds limit is a backstop, scaled by timeout_scale: a proof is bounded by
+        # its heartbeats, which count work done and so decide the same on a loaded machine
+        self._scale = float(cfg.get("timeout_scale", 1))
+        self._lake_timeout = cfg.get("lake_timeout", 120) * self._scale
         self._mem_cap = _resolve_mem_cap(cfg)
         self._worker = ReplWorker(
             project_dir,
-            cmd_timeout=cfg.get("cmd_timeout", 30),
-            import_timeout=cfg.get("import_timeout", 180),
+            cmd_timeout=cfg.get("cmd_timeout", 30) * self._scale,
+            import_timeout=cfg.get("import_timeout", 180) * self._scale,
             env_cache_cap=cfg.get("env_cache_cap", 8),
             mem_cap_bytes=self._mem_cap,
         )
@@ -547,7 +550,7 @@ class LeanServer:
         once on top of code's imports and is reused by every later check with the
         same imports and prelude (ignored with env)."""
         cancel_point()
-        r = self._check(code, timeout, env, prelude)
+        r = self._check(code, None if timeout is None else timeout * self._scale, env, prelude)
         cancel_point()  # a function whose time ran out during the call writes nothing from it
         return r
 

@@ -114,6 +114,16 @@ class PBTResult:
     message: str
 
 _lean_call_count = 0
+# seconds this process spent building crate envs and replaying their specs into them,
+# a restart's rebuild included: run._with_timeout adds them to the running function's
+# time, so a rebuild it did not cause does not cost it its attempts
+_env_seconds = 0.0
+_env_since = None  # when the build or replay under way began
+
+
+def env_seconds():
+    return _env_seconds + (time.monotonic() - _env_since if _env_since is not None else 0.0)
+
 
 _PROJECT_DIR = _lss_config.default_project_dir()
 def get_lean_calls():
@@ -277,8 +287,12 @@ HAMMER = "hammer { disableGrind := true }"
 AENEAS_CLOSE = ("all_goals (try simp)\n  all_goals (try simp_lists [*])\n  "
                 "all_goals first | (simp_all; done) | (simp_all <;> scalar_tac; done) | (scalar_tac +nonLin; done) "
                 "| (agrind; done) | grind")
-# a step* left at a branch splits it and steps on, twice (an `if` inside a do block)
-AENEAS_SPLIT = "\n  all_goals (try split)\n  all_goals (try step*)" * 2
+# a step* left at a branch splits it and steps on, four times: each `!=` on a type with a
+# derived PartialEq uses Rust's default `ne`, whose Aeneas spec leaves its `eq` as a goal
+# that the next step* closes, then the `if` on its result needs a split. three such
+# comparisons in a row (a function picking among three parameter sets) took four rounds
+# to prove all five of their candidate specs; two left the third `if` open
+AENEAS_SPLIT = "\n  all_goals (try split)\n  all_goals (try step*)" * 4
 # a crate constant that is a scalar value (`def mlkem.ntt.Q : Std.U32 := 3329#u32`), as
 # Aeneas writes it (irreducible): its type, then its literal
 # an enum Aeneas gives a discriminant, `@[discriminant isize [1,2,3]]` above `inductive E where`
@@ -883,23 +897,36 @@ class LeanChecker:
     def _aeneas_env_for(self, project_dir):
         """the crate's current env, rebuilding (and replaying admitted specs, in
         proof order, callees-first) if the server restarted since it was built."""
+        global _env_seconds, _env_since
         aeneas_dir = _lss_config.project_dir("aeneas")
         server = _lean_server.get_server(aeneas_dir)
         state = self._aeneas_env.get(project_dir)
-        if state is None:
-            state = self._aeneas_build_env(project_dir)
-            if state["ok"]:
-                self._replay_journal(project_dir, state)
+        if state is not None and state["restarts"] == server.restarts():
             return state
-        if state["restarts"] != server.restarts():
-            admitted, helpers = state["admitted"], state.get("helpers", {})
-            state = self._aeneas_build_env(project_dir)
-            if state["ok"]:
-                if helpers:
-                    self.ensure_helpers(project_dir, "\n\n".join(helpers.values()), state, record=False)
-                for name, stmt, tactic, unit in admitted:
-                    self._aeneas_admit(project_dir, state, name, stmt, tactic, unit, record=False)
-        return state
+        t0 = _env_since = time.monotonic()
+        old = state
+        try:
+            # a replay a restart cuts short (one of its admits ran past its limit) leaves every
+            # later admit failing on the lost env, each reported as a spec the kernel rejected:
+            # one probe's replay kept 7 of 29 and went on. such a replay is started again from
+            # a new build; a second one cut short stops the run, as a build that fails twice does
+            for _ in range(2):
+                state = self._aeneas_build_env(project_dir)
+                if state["ok"]:
+                    if old is None:
+                        self._replay_journal(project_dir, state)
+                    else:
+                        if old.get("helpers"):
+                            self.ensure_helpers(project_dir, "\n\n".join(old["helpers"].values()), state,
+                                                record=False)
+                        for name, stmt, tactic, unit in old["admitted"]:
+                            self._aeneas_admit(project_dir, state, name, stmt, tactic, unit, record=False)
+                if not state["ok"] or state["restarts"] == server.restarts():
+                    return state
+                print(f"  crate env: {project_dir}: the server restarted during the replay; building it again")
+            raise CrateEnvUnavailable(f"{project_dir}: the server restarted during two replays of its proved specs")
+        finally:
+            _env_seconds, _env_since = _env_seconds + time.monotonic() - t0, None
 
     def _replay_journal(self, project_dir, state):
         """a fresh env of a crate whose run an earlier process began: define its helpers

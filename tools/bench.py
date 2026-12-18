@@ -437,7 +437,8 @@ def results(tag, runs_dir=os.path.join(".lss", "runs")):
     with open(os.path.join(".lss", "bench", tag, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
     rows = {u: {"status": "unknown", "reason": "no result", "usd": 0.0, "input": 0, "output": 0,
-                "lean_s": 0.0, "seconds": 0.0, "proved": 0, "generated": 0, "result_spec": None} for u in meta["units"]}
+                "lean_s": 0.0, "seconds": 0.0, "proved": 0, "generated": 0, "result_spec": None,
+                "not_compiled": 0, "negatives": [0, 0]} for u in meta["units"]}
     callees = set(meta.get("callees", []))
     meta["pins"] = []
     for _, evs in _tag_events(tag, runs_dir):  # a resumed run has several files, in run order
@@ -457,7 +458,11 @@ def results(tag, runs_dir=os.path.join(".lss", "runs")):
                 r["output"] += e.get("output_tokens", 0)
             elif e["kind"] == "lean":
                 r["lean_s"] += e.get("elapsed", 0.0)
+            elif e["kind"] == "verdict" and e.get("fail_gate") == "g1":
+                r["not_compiled"] += 1  # the well-formedness gate: the statement does not elaborate
             elif e["kind"] == "verdict" and e.get("status") == "proved":
+                if e.get("negatives"):
+                    r["negatives"] = [a + b for a, b in zip(r["negatives"], e["negatives"])]
                 # True once a proved spec rules out a wrong result on the inputs at large;
                 # "narrow" while those that do hold only on few of the sampled inputs (a
                 # loop's empty range); False while every one checked accepts every wrong
@@ -491,7 +496,19 @@ def report(tag):
     lo, hi = wilson(k, n)
     kt = sum(1 for s in statuses if s == "proved_total")
     lt, ht = wilson(kt, n)
-    print(f"yield: {k} of {n} functions have a kernel-proved spec ({k / n if n else 0:.0%}, 95% CI {lo:.0%}-{hi:.0%})")
+    print(f"functions with a kernel-proved spec: {k} of {n} ({k / n if n else 0:.0%}, 95% CI {lo:.0%}-{hi:.0%})")
+    # the paper's measures over candidates (their names in SpecRL in brackets): yield is
+    # proved / generated, compilable the candidates the well-formedness gate admits
+    # (Compilable), completeness the negative tests proved specs reject (Completeness)
+    gen = sum(r["generated"] for r in rows.values())
+    prov = sum(r["proved"] for r in rows.values())
+    per = [r["proved"] / r["generated"] for r in rows.values() if r["generated"]]
+    print(f"yield (proved / generated): {prov} of {gen} ({prov / gen if gen else 0:.0%}); "
+          f"mean over functions {sum(per) / len(per) if per else 0:.0%}")
+    nc = sum(r["not_compiled"] for r in rows.values())
+    print(f"compilable: {gen - nc} of {gen} candidates pass the well-formedness gate")
+    rej, tried = (sum(r["negatives"][i] for r in rows.values()) for i in (0, 1))
+    print(f"completeness: proved specs reject {rej} of {tried} negative tests ({rej / tried if tried else 0:.0%})")
     print(f"total correctness: {kt} of {n} ({lt:.0%}-{ht:.0%})")
     about = [r["result_spec"] for r in rows.values()]
     print(f"a proved spec that rules out a wrong result: {about.count(True)} of {n}; only on a narrow set of "

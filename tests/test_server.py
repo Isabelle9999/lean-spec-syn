@@ -335,8 +335,8 @@ try:
             w20._restart()
             check("case20 a restart with no answer leaves no process", w20._proc is None and dropped20,
                   f"proc={w20._proc} dropped={dropped20}")
-            check("case20 a starting REPL gets the import time limit to answer, at least 30s",
-                  dropped20 == [max(30, cfg["import_timeout"])], str(dropped20))
+            check("case20 a starting REPL gets the import time limit, times timeout_scale, to answer, at least 30s",
+                  dropped20 == [max(30, cfg["import_timeout"] * cfg.get("timeout_scale", 1))], str(dropped20))
             r20 = s20.check("#check Nat")
             check("case20 the next command starts the REPL again and runs there, not in lake",
                   r20.via == "repl" and r20.rc == 0 and w20._proc is not None and s20.stats()["restarts"] == 2,

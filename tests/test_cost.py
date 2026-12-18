@@ -434,6 +434,8 @@ def run_static_attempts():
           "unfold f\n  step*\n  all_goals (try split)" in q_part and "global_simps" not in code
           and "| (scalar_tac +nonLin; done) | (agrind; done)" in q_part
           and "Aeneas.Std.UScalar.eq_equiv" in q_part and "(agrind; done) | grind" in q_part, q_part[:400])
+    check("branches are split and stepped four times, enough for three `!=` in a row, each with its `if`",
+          q_part.count("all_goals (try split)\n  all_goals (try step*)") == 4, q_part[:600])
     check("callees with no spec of their own are opened with the function, enum arguments split",
           "unfold f C.g\n  all_goals (try cases_type* C.Mode)\n  all_goals (try step*)" in u_part, u_part[:300])
     check("a recursive callee, one with a proved spec, one with no code and a type that is not an enum are left alone",
@@ -1294,6 +1296,65 @@ def run_static_journal():
               not st3["admitted"] and "1 of 2 entries; failed: lss_admitted_4" in out.getvalue(), out.getvalue())
 
 
+def run_static_replay_restart():
+    """a replay that a restart cuts short is started again from a new build; a second one
+    stops the run, never leaving the specs after the restart out as kernel rejections."""
+    print("=== static: a replay cut short by a restart ===")
+    import contextlib
+    import io
+    import re
+    import tempfile
+    import lean
+    import lean_server
+    import callgraph
+
+    journal = os.path.join(tempfile.mkdtemp(), "journal-Crate.jsonl")
+    with open(journal, "w", encoding="utf-8") as f:
+        for n in (4, 5, 6):
+            f.write(json.dumps({"project": "/crate", "admit": f"lss_admitted_{n}", "stmt": f"∀ x, Crate.f x ⦃ r => r = x + {n} ⦄",
+                                "tactic": "unfold Crate.f; step*", "unit": "Crate.f"}) + "\n")
+
+    class _Restarting(FakeServer):
+        """restarts while it admits lss_admitted_5, `times` times: the admits after it then
+        fail on the lost env, as any call does whose env the restart took"""
+        def __init__(self, times):
+            super().__init__(self.answer)
+            self.n, self.times = 0, times
+
+        def answer(self, code):
+            names = re.findall(r"name:(lss_admitted_\d+)", code)
+            if "lss_admitted_5" in names and self.times:
+                self.times -= 1
+                self.n += 1
+                return ":0:0: error: lean repl timeout"
+            return "".join(_verdict_line(n, True) for n in names)
+
+        def restarts(self):
+            return self.n
+
+        def stats(self):
+            return {"restarts": self.n}
+
+    def replay(times):
+        fake = _Restarting(times)
+        out = io.StringIO()
+        with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: _Graph())), \
+                Patch((os, "environ", {**os.environ, "LSS_JOURNAL": journal})), contextlib.redirect_stdout(out):
+            try:
+                st = lean.LeanChecker(project_dir="/aeneas")._aeneas_env_for("/crate")
+            except lean.CrateEnvUnavailable as e:
+                st = e
+        return st, out.getvalue()
+
+    st, out = replay(1)
+    check("a replay a restart cut short is started again from a new build, and keeps every spec",
+          isinstance(st, dict) and [a[0] for a in st["admitted"]] == ["lss_admitted_4", "lss_admitted_5", "lss_admitted_6"]
+          and "the server restarted during the replay; building it again" in out, f"{st} {out}"[:600])
+    st, out = replay(2)
+    check("a second replay cut short stops the run, as a build that fails twice does",
+          isinstance(st, lean.CrateEnvUnavailable) and "two replays" in str(st), f"{st} {out}"[:600])
+
+
 def run_static_constants():
     """a crate's scalar constants reach the solvers as value lemmas; only a struct constant
     the unit's code names is unfolded; a value lemma Lean rejects costs only itself."""
@@ -1356,9 +1417,49 @@ def run_static_constants():
           f"{env} {server.sent} {out.getvalue()}")
 
 
+def run_static_timeout_scale():
+    """a Lean call's seconds limit is a backstop scaled by [server] timeout_scale; a proof
+    is bounded by its heartbeats, so a loaded machine does not change what is proved."""
+    print("=== static: seconds limits scaled by timeout_scale ===")
+    import lean_server
+    import lss_config
+    import tomllib
+
+    made, runs = [], []
+
+    class _Worker:
+        def __init__(self, project_dir, cmd_timeout=30, import_timeout=180, env_cache_cap=8, mem_cap_bytes=None):
+            made.append((cmd_timeout, import_timeout))
+
+        def start(self):
+            return True
+
+        def run(self, code, cmd_timeout=None, env=None, prelude=""):
+            runs.append(cmd_timeout)
+            return lean_server.CheckResult(stdout="", stderr="", rc=0, via="repl", new_env=1)
+
+    with Patch((lean_server, "ReplWorker", _Worker)):
+        s = lean_server.LeanServer("/p", {"cmd_timeout": 30, "import_timeout": 180, "lake_timeout": 120,
+                                          "timeout_scale": 3, "memory_cap": False})
+        s.check("theorem t : True := trivial", timeout=210, env=5)
+        s.check("theorem t : True := trivial", env=5)
+        plain = lean_server.LeanServer("/p", {"memory_cap": False})
+        plain.check("x", timeout=90, env=5)
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lss.toml"), "rb") as f:
+        toml_scale = tomllib.load(f)["server"].get("timeout_scale")
+    check("every seconds limit a Lean call gets is multiplied by timeout_scale: a call's own, the "
+          "command default, the import's and lake's",
+          runs[:2] == [630, None] and made[0] == (90, 540) and s._lake_timeout == 360, f"{runs} {made}")
+    check("without timeout_scale a limit is as given", runs[2:] == [90], str(runs))
+    check("the shipped config scales by 3, the default too",
+          toml_scale == 3 and lss_config.server_cfg()["timeout_scale"] == 3, str(toml_scale))
+
+
 if static:
+    run_static_timeout_scale()
     run_static_constants()
     run_static_journal()
+    run_static_replay_restart()
     run_static_routing()
     run_static_hammer_closer()
     run_static_attempts()

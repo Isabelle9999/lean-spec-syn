@@ -59,6 +59,7 @@ def server_cfg():
         "env_cache_cap": 8,
         "max_restarts": 20,
         "hammer_timeout": 90,
+        "timeout_scale": 3,
         "memory_cap": True,
         "memory_fraction": 0.4,
     }

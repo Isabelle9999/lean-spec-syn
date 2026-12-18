@@ -97,6 +97,29 @@ def run_static_cancel():
     time.sleep(0.05)
     check("and its thread is gone", threading.active_count() <= before, str(threading.active_count()))
 
+    import lean
+
+    class _Server:
+        def restarts(self):
+            return 0
+
+    checker = lean.LeanChecker()
+    setattr(checker, "_aeneas_build_env", lambda project_dir: time.sleep(0.3) or {"ok": False, "error": "x"})
+
+    def rebuilt():  # 0.3 s building the crate env, then 0.1 s of its own
+        checker._aeneas_env_for("/crate")
+        time.sleep(0.1)
+        return "done"
+    get_server, lean_server.get_server = lean_server.get_server, lambda *a, **k: _Server()
+    try:
+        res = run._with_timeout(rebuilt, 0.25)
+    finally:
+        lean_server.get_server = get_server
+    check("a function's time does not count the seconds spent rebuilding the crate env: 0.1 s of its own "
+          "fits its 0.25 s after a 0.3 s rebuild", res == ("done", False), str(res))
+    res = run._with_timeout(lambda: time.sleep(0.4) or "late", 0.25)
+    check("and a function past its time with no rebuild still times out", res == (None, True), str(res))
+
     sent = []
 
     class _Messages:
@@ -559,6 +582,8 @@ def run_static_bench():
                 json.dump(meta, f)
             with open(f".lss/runs/run_{tag}.events.jsonl", "w") as f:
                 f.write(json.dumps({"kind": "run_start", "tag": tag, "project": "/s/a"}) + "\n")
+                f.write(json.dumps({"kind": "verdict", "unit": "u1", "status": "proved", "negatives": [3, 4]}) + "\n")
+                f.write(json.dumps({"kind": "verdict", "unit": "u2", "status": "rejected", "fail_gate": "g1"}) + "\n")
                 for u, st in res.items():
                     f.write(json.dumps({"kind": "llm", "unit": u, "usd": 0.5, "input_tokens": 100, "output_tokens": 10}) + "\n")
                     f.write(json.dumps({"kind": "llm", "unit": u, "usd": 0.25, "input_tokens": 50, "output_tokens": 5}) + "\n")
@@ -576,8 +601,13 @@ def run_static_bench():
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             bench.report("base")
-        check("yield counts unknown functions in its denominator, with a Wilson interval",
-              "yield: 1 of 3 functions have a kernel-proved spec (33%, 95% CI 6%-79%)" in out.getvalue(), out.getvalue())
+        check("the functions with a proved spec count unknown functions in their denominator, with a Wilson interval",
+              "functions with a kernel-proved spec: 1 of 3 (33%, 95% CI 6%-79%)" in out.getvalue(), out.getvalue())
+        check("yield is proved / generated over candidates, also as a mean over functions; compilable counts "
+              "the candidates the well-formedness gate admits; completeness the negative tests proved specs reject",
+              "yield (proved / generated): 2 of 6 (33%); mean over functions 33%" in out.getvalue()
+              and "compilable: 5 of 6 candidates pass the well-formedness gate" in out.getvalue()
+              and "completeness: proved specs reject 3 of 4 negative tests (75%)" in out.getvalue(), out.getvalue())
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             gains, losses = bench.compare("base", "new")
@@ -882,16 +912,17 @@ def run_static_full_run():
     try:
         events.configure(1, {})
         proved = {"stmt": "f x ⦃ r => r = x ⦄", "proof": "unfold f; step*", "axioms": ["propext", "Quot.sound"],
-                  "bounded": {"status": "pass", "rules_out_wrong": True}}
+                  "bounded": {"status": "pass", "rules_out_wrong": True, "negatives": [5, 6]}}
         synth._verdict(proved, status="proved", method="aeneas:a")
         synth._verdict({"stmt": "g x ⦃ r => r = x ⦄", "proof": "stale"}, status="unproved", method="")
         evs = [e for e in _read_events(events.log_path()) if e["kind"] == "verdict"]
     finally:
         os.chdir(old_cwd)
-    check("a proved verdict records its proof, the axioms the kernel found and whether it rules out a wrong "
-          "result; any other verdict none of them",
+    check("a proved verdict records its proof, the axioms the kernel found, whether it rules out a wrong "
+          "result and the negative tests it rejects; any other verdict none of them",
           evs[0].get("proof") == "unfold f; step*" and evs[0].get("axioms") == ["propext", "Quot.sound"]
-          and evs[0].get("rules_out_wrong") is True and "rules_out_wrong" not in evs[1]
+          and evs[0].get("rules_out_wrong") is True and evs[0].get("negatives") == [5, 6]
+          and "rules_out_wrong" not in evs[1] and "negatives" not in evs[1]
           and "proof" not in evs[1] and "axioms" not in evs[1], str(evs))
 
 

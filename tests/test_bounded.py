@@ -484,6 +484,17 @@ def run_static_check():
           says["status"] == only_ok["status"] == "pass" and says.get("rules_out_wrong") is True
           and only_ok.get("rules_out_wrong") is False and got.get("rules_out_wrong") is None,
           f"{says} {only_ok}")
+    calls = []
+
+    def every_other(row, o):  # rejects the 1st, 3rd, ... wrong output it is shown
+        calls.append(o)
+        return "violates" if len(calls) % 2 else "holds"
+    part = _check(FakeLean(filtered, post_outcome=every_other))
+    check("a pass records the share of negative tests the postcondition rejects, [rejected, tried], over every "
+          "wrong output of every probed input, not only up to the first rejection",
+          part.get("negatives") == [(len(calls) + 1) // 2, len(calls)] and len(calls) > 2
+          and says.get("negatives") == [len(calls), len(calls)] and only_ok.get("negatives") == [0, len(calls)],
+          f"{part.get('negatives')} {says.get('negatives')} {only_ok.get('negatives')} {len(calls)}")
     lanes = ["array", ["int", "Std.U16"], {"binder": "N"}]
     seen = []
     const_n = FakeLean(lambda r: {"outcome": "holds", "value": json.dumps([str(x) for x in r[1]])},
