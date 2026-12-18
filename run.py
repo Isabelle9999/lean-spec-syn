@@ -64,8 +64,8 @@ def _start_log():
 
 
 # how long a timed-out function may take to reach its next Lean or LLM call: longer
-# than any one call (a Lean command stops by 600 s, the crate env's limit; an LLM
-# request by the SDK's 600 s read timeout, retried twice)
+# than any one call (a Lean command stops by 600 s, the crate env's limit, times
+# [server] timeout_scale, 3; an LLM request by the SDK's 600 s read timeout, retried twice)
 CANCEL_WAIT = 3600
 
 

@@ -1358,7 +1358,46 @@ def run_static_constants():
           f"{env} {server.sent} {out.getvalue()}")
 
 
+def run_static_timeout_scale():
+    """a Lean call's seconds limit is a backstop scaled by [server] timeout_scale; a proof
+    is bounded by its heartbeats, so a loaded machine does not change what is proved."""
+    print("=== static: seconds limits scaled by timeout_scale ===")
+    import lean_server
+    import lss_config
+    import tomllib
+
+    made, runs = [], []
+
+    class _Worker:
+        def __init__(self, project_dir, cmd_timeout=30, import_timeout=180, env_cache_cap=8, mem_cap_bytes=None):
+            made.append((cmd_timeout, import_timeout))
+
+        def start(self):
+            return True
+
+        def run(self, code, cmd_timeout=None, env=None, prelude=""):
+            runs.append(cmd_timeout)
+            return lean_server.CheckResult(stdout="", stderr="", rc=0, via="repl", new_env=1)
+
+    with Patch((lean_server, "ReplWorker", _Worker)):
+        s = lean_server.LeanServer("/p", {"cmd_timeout": 30, "import_timeout": 180, "lake_timeout": 120,
+                                          "timeout_scale": 3, "memory_cap": False})
+        s.check("theorem t : True := trivial", timeout=210, env=5)
+        s.check("theorem t : True := trivial", env=5)
+        plain = lean_server.LeanServer("/p", {"memory_cap": False})
+        plain.check("x", timeout=90, env=5)
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lss.toml"), "rb") as f:
+        toml_scale = tomllib.load(f)["server"].get("timeout_scale")
+    check("every seconds limit a Lean call gets is multiplied by timeout_scale: a call's own, the "
+          "command default, the import's and lake's",
+          runs[:2] == [630, None] and made[0] == (90, 540) and s._lake_timeout == 360, f"{runs} {made}")
+    check("without timeout_scale a limit is as given", runs[2:] == [90], str(runs))
+    check("the shipped config scales by 3, the default too",
+          toml_scale == 3 and lss_config.server_cfg()["timeout_scale"] == 3, str(toml_scale))
+
+
 if static:
+    run_static_timeout_scale()
     run_static_constants()
     run_static_journal()
     run_static_routing()
