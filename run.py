@@ -452,7 +452,7 @@ def main():
         print("\n" + summary_table(reports))
     if statuses:
         k, n = yield_counts(statuses)
-        print(f"yield: {k} of {n} functions attempted have a kernel-proved spec (timeouts and crashes count as unknown)")
+        print(f"functions with a kernel-proved spec: {k} of {n} attempted (timeouts and crashes count as unknown)")
 
     _ev = events.get_stats()
     _wall = time.time() - _t_main_start

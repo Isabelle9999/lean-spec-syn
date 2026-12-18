@@ -582,6 +582,8 @@ def run_static_bench():
                 json.dump(meta, f)
             with open(f".lss/runs/run_{tag}.events.jsonl", "w") as f:
                 f.write(json.dumps({"kind": "run_start", "tag": tag, "project": "/s/a"}) + "\n")
+                f.write(json.dumps({"kind": "verdict", "unit": "u1", "status": "proved", "negatives": [3, 4]}) + "\n")
+                f.write(json.dumps({"kind": "verdict", "unit": "u2", "status": "rejected", "fail_gate": "g1"}) + "\n")
                 for u, st in res.items():
                     f.write(json.dumps({"kind": "llm", "unit": u, "usd": 0.5, "input_tokens": 100, "output_tokens": 10}) + "\n")
                     f.write(json.dumps({"kind": "llm", "unit": u, "usd": 0.25, "input_tokens": 50, "output_tokens": 5}) + "\n")
@@ -599,8 +601,13 @@ def run_static_bench():
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             bench.report("base")
-        check("yield counts unknown functions in its denominator, with a Wilson interval",
-              "yield: 1 of 3 functions have a kernel-proved spec (33%, 95% CI 6%-79%)" in out.getvalue(), out.getvalue())
+        check("the functions with a proved spec count unknown functions in their denominator, with a Wilson interval",
+              "functions with a kernel-proved spec: 1 of 3 (33%, 95% CI 6%-79%)" in out.getvalue(), out.getvalue())
+        check("yield is proved / generated over candidates, also as a mean over functions; compilable counts "
+              "the candidates the well-formedness gate admits; completeness the negative tests proved specs reject",
+              "yield (proved / generated): 2 of 6 (33%); mean over functions 33%" in out.getvalue()
+              and "compilable: 5 of 6 candidates pass the well-formedness gate" in out.getvalue()
+              and "completeness: proved specs reject 3 of 4 negative tests (75%)" in out.getvalue(), out.getvalue())
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             gains, losses = bench.compare("base", "new")
