@@ -1296,6 +1296,65 @@ def run_static_journal():
               not st3["admitted"] and "1 of 2 entries; failed: lss_admitted_4" in out.getvalue(), out.getvalue())
 
 
+def run_static_replay_restart():
+    """a replay that a restart cuts short is started again from a new build; a second one
+    stops the run, never leaving the specs after the restart out as kernel rejections."""
+    print("=== static: a replay cut short by a restart ===")
+    import contextlib
+    import io
+    import re
+    import tempfile
+    import lean
+    import lean_server
+    import callgraph
+
+    journal = os.path.join(tempfile.mkdtemp(), "journal-Crate.jsonl")
+    with open(journal, "w", encoding="utf-8") as f:
+        for n in (4, 5, 6):
+            f.write(json.dumps({"project": "/crate", "admit": f"lss_admitted_{n}", "stmt": f"∀ x, Crate.f x ⦃ r => r = x + {n} ⦄",
+                                "tactic": "unfold Crate.f; step*", "unit": "Crate.f"}) + "\n")
+
+    class _Restarting(FakeServer):
+        """restarts while it admits lss_admitted_5, `times` times: the admits after it then
+        fail on the lost env, as any call does whose env the restart took"""
+        def __init__(self, times):
+            super().__init__(self.answer)
+            self.n, self.times = 0, times
+
+        def answer(self, code):
+            names = re.findall(r"name:(lss_admitted_\d+)", code)
+            if "lss_admitted_5" in names and self.times:
+                self.times -= 1
+                self.n += 1
+                return ":0:0: error: lean repl timeout"
+            return "".join(_verdict_line(n, True) for n in names)
+
+        def restarts(self):
+            return self.n
+
+        def stats(self):
+            return {"restarts": self.n}
+
+    def replay(times):
+        fake = _Restarting(times)
+        out = io.StringIO()
+        with Patch((lean_server, "get_server", lambda *a, **k: fake), (callgraph, "for_project", lambda p: _Graph())), \
+                Patch((os, "environ", {**os.environ, "LSS_JOURNAL": journal})), contextlib.redirect_stdout(out):
+            try:
+                st = lean.LeanChecker(project_dir="/aeneas")._aeneas_env_for("/crate")
+            except lean.CrateEnvUnavailable as e:
+                st = e
+        return st, out.getvalue()
+
+    st, out = replay(1)
+    check("a replay a restart cut short is started again from a new build, and keeps every spec",
+          isinstance(st, dict) and [a[0] for a in st["admitted"]] == ["lss_admitted_4", "lss_admitted_5", "lss_admitted_6"]
+          and "the server restarted during the replay; building it again" in out, f"{st} {out}"[:600])
+    st, out = replay(2)
+    check("a second replay cut short stops the run, as a build that fails twice does",
+          isinstance(st, lean.CrateEnvUnavailable) and "two replays" in str(st), f"{st} {out}"[:600])
+
+
 def run_static_constants():
     """a crate's scalar constants reach the solvers as value lemmas; only a struct constant
     the unit's code names is unfolded; a value lemma Lean rejects costs only itself."""
@@ -1400,6 +1459,7 @@ if static:
     run_static_timeout_scale()
     run_static_constants()
     run_static_journal()
+    run_static_replay_restart()
     run_static_routing()
     run_static_hammer_closer()
     run_static_attempts()

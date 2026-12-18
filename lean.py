@@ -904,20 +904,27 @@ class LeanChecker:
         if state is not None and state["restarts"] == server.restarts():
             return state
         t0 = _env_since = time.monotonic()
+        old = state
         try:
-            if state is None:
+            # a replay a restart cuts short (one of its admits ran past its limit) leaves every
+            # later admit failing on the lost env, each reported as a spec the kernel rejected:
+            # one probe's replay kept 7 of 29 and went on. such a replay is started again from
+            # a new build; a second one cut short stops the run, as a build that fails twice does
+            for _ in range(2):
                 state = self._aeneas_build_env(project_dir)
                 if state["ok"]:
-                    self._replay_journal(project_dir, state)
-                return state
-            admitted, helpers = state["admitted"], state.get("helpers", {})
-            state = self._aeneas_build_env(project_dir)
-            if state["ok"]:
-                if helpers:
-                    self.ensure_helpers(project_dir, "\n\n".join(helpers.values()), state, record=False)
-                for name, stmt, tactic, unit in admitted:
-                    self._aeneas_admit(project_dir, state, name, stmt, tactic, unit, record=False)
-            return state
+                    if old is None:
+                        self._replay_journal(project_dir, state)
+                    else:
+                        if old.get("helpers"):
+                            self.ensure_helpers(project_dir, "\n\n".join(old["helpers"].values()), state,
+                                                record=False)
+                        for name, stmt, tactic, unit in old["admitted"]:
+                            self._aeneas_admit(project_dir, state, name, stmt, tactic, unit, record=False)
+                if not state["ok"] or state["restarts"] == server.restarts():
+                    return state
+                print(f"  crate env: {project_dir}: the server restarted during the replay; building it again")
+            raise CrateEnvUnavailable(f"{project_dir}: the server restarted during two replays of its proved specs")
         finally:
             _env_seconds, _env_since = _env_seconds + time.monotonic() - t0, None
 
