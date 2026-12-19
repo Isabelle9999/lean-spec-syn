@@ -4,6 +4,7 @@
   python tools/bench.py run dev --tag baseline [--set proof.rust_hammer=true]
   python tools/bench.py run all --tag full1 --final [--jobs 2] [--resume]
   python tools/bench.py run all --tag sym1 --suite CRATE_DIR... [--jobs 2] [--workers 2] [--resume]
+  python tools/bench.py precision baseline              mutants each proved spec rules out (no LLM)
   python tools/bench.py report baseline
   python tools/bench.py compare baseline hammer
 
@@ -509,6 +510,13 @@ def report(tag):
     print(f"compilable: {gen - nc} of {gen} candidates pass the well-formedness gate")
     rej, tried = (sum(r["negatives"][i] for r in rows.values()) for i in (0, 1))
     print(f"completeness: proved specs reject {rej} of {tried} negative tests ({rej / tried if tried else 0:.0%})")
+    measured = os.path.join(".lss", "bench", tag, "precision.json")
+    if os.path.exists(measured):
+        import precision
+        with open(measured, encoding="utf-8") as f:
+            print("\n".join(precision.summary(json.load(f)["functions"])))
+    else:
+        print(f"precision: not measured (python tools/bench.py precision {tag})")
     print(f"total correctness: {kt} of {n} ({lt:.0%}-{ht:.0%})")
     about = [r["result_spec"] for r in rows.values()]
     print(f"a proved spec that rules out a wrong result: {about.count(True)} of {n}; only on a narrow set of "
@@ -581,6 +589,9 @@ def main(argv=None):
     r.add_argument("--resume", action="store_true", help="finish a run of this tag that stopped")
     r.add_argument("--workers", type=int, default=1,
                    help="processes per crate at once: its functions run depth by depth, each depth split over them")
+    pr = sub.add_parser("precision")
+    pr.add_argument("tag")
+    pr.add_argument("--seed", type=int, default=0)
     rp = sub.add_parser("report")
     rp.add_argument("tag")
     c = sub.add_parser("compare")
@@ -599,6 +610,10 @@ def main(argv=None):
         run(args.set, args.tag, _overrides(args.overrides), final=args.final,
             suite=[os.path.expanduser(p) for p in args.suite or []], jobs=args.jobs, resume=args.resume,
             workers=args.workers)
+    elif args.cmd == "precision":
+        import precision
+        os.environ.pop("LSS_JOURNAL", None)  # evaluation needs no proved spec replayed
+        precision.run(args.tag, seed=args.seed)
     elif args.cmd == "report":
         report(args.tag)
     else:

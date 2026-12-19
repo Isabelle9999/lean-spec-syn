@@ -608,6 +608,19 @@ def run_static_bench():
               "yield (proved / generated): 2 of 6 (33%); mean over functions 33%" in out.getvalue()
               and "compilable: 5 of 6 candidates pass the well-formedness gate" in out.getvalue()
               and "completeness: proved specs reject 3 of 4 negative tests (75%)" in out.getvalue(), out.getvalue())
+        check("a run whose precision was not measured says so, and how to measure it",
+              "precision: not measured (python tools/bench.py precision base)" in out.getvalue(), out.getvalue())
+        with open(".lss/bench/new/precision.json", "w") as f:
+            json.dump({"seed": 0, "cap": 40, "functions": {"u1": {
+                "mutants": 9, "measured": 8, "specs": 1, "specs_not_evaluated": 0, "stillborn": 1, "timed_out": 1,
+                "not_shown_to_differ": 3, "certified": 4, "killed": 3, "survivors": ["x"], "kills_by_spec": {}}}}, f)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            bench.report("new")
+        check("a measured run's report gives precision, killed / certified mutants, after completeness",
+              "completeness:" in out.getvalue() and "precision: proved specs kill 3 of 4 certified mutants (75%)"
+              in out.getvalue() and out.getvalue().index("completeness:")
+              < out.getvalue().index("precision: proved specs kill 3 of 4 certified mutants (75%)"), out.getvalue())
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             gains, losses = bench.compare("base", "new")
