@@ -923,18 +923,21 @@ def check_spec(checker, stmt, unit, project_dir, seed=0, helpers=""):
     return verdict
 
 
-def _verdict(lean, stmt, unit, project_dir, seed):
+def sampled(lean, stmt, seed=0):
+    """(the statement's plan, its free binders' types, the call's result type or None,
+    the sampled rows smallest first, the function that fills an array's length binder
+    in a row), or (None, the verdict that ends the check there)."""
     try:
         plan, why = lean.plan(stmt)
     except OSError as e:  # no translated crate at project_dir: nothing to run
-        return {"status": "skipped", "detail": str(e)}
+        return None, {"status": "skipped", "detail": str(e)}
     if plan is None:
-        return {"status": "timeout" if why == "timeout" else "skipped", "detail": why}
+        return None, {"status": "timeout" if why == "timeout" else "skipped", "detail": why}
     if not plan.get("ok"):
         d = plan.get("detail", "")
         if d.startswith(NOT_EVALUATED):
-            return {"status": "not_evaluated", "detail": d[len(NOT_EVALUATED):].strip()[:300]}
-        return _no_code(d) or {"status": "skipped", "detail": d[:300]}
+            return None, {"status": "not_evaluated", "detail": d[len(NOT_EVALUATED):].strip()[:300]}
+        return None, _no_code(d) or {"status": "skipped", "detail": d[:300]}
     try:
         args = [type_ir(f["ir"], top=True) for f in plan["free"]]
         # (array, its length's binder): the binder takes the array's length in every row
@@ -942,9 +945,9 @@ def _verdict(lean, stmt, unit, project_dir, seed):
         ties = [(j, free_names.index(f["ir"][2]["binder"])) for j, f in enumerate(plan["free"])
                 if f["ir"][0] == "array" and isinstance(f["ir"][2], dict)]
     except tc.Unsupported as e:
-        return {"status": "not_evaluated", "detail": f"a sampled binder's type: {e.reason}"}
+        return None, {"status": "not_evaluated", "detail": f"a sampled binder's type: {e.reason}"}
     except ValueError:
-        return {"status": "not_evaluated", "detail": "an array's length is a binder the check does not sample"}
+        return None, {"status": "not_evaluated", "detail": "an array's length is a binder the check does not sample"}
 
     def tie(row):
         row = list(row)
@@ -957,13 +960,21 @@ def _verdict(lean, stmt, unit, project_dir, seed):
         ret = type_ir(plan["ret"], top=True)
     except tc.Unsupported:
         ret = None  # outcomes still evaluate; no values, perturbations or kernel refutation
+    # smallest first: a batch that runs out of time then holds the largest inputs only
+    rows = sorted((tie(r) for r in sample_rows(args, seed=seed)), key=lambda r: sum(size(t, x) for t, x in zip(args, r)))
+    return (plan, args, ret, rows, tie), None
+
+
+def _verdict(lean, stmt, unit, project_dir, seed):
+    s, verdict = sampled(lean, stmt, seed)
+    if s is None:
+        return verdict
+    plan, args, ret, rows, tie = s
     binders, insts = plan["binders"], plan.get("insts", [])
     # a postcondition Lean cannot decide (a statement about a backward function's every
     # input) still lets the call run: a failing call refutes the statement, which claims
     # success whatever the postcondition says; a succeeding one decides nothing
     decided = plan.get("post_decidable", True)
-    # smallest first: a batch that runs out of time then holds the largest inputs only
-    rows = sorted((tie(r) for r in sample_rows(args, seed=seed)), key=lambda r: sum(size(t, x) for t, x in zip(args, r)))
     ev, why = lean.eval(stmt, args, ret, rows)
     if ev is None:
         return _no_code(why) or {"status": "timeout" if why == "timeout" else "skipped", "detail": why}

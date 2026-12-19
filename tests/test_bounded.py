@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
 
 import bounded  # noqa: E402
+import precision  # noqa: E402
 import translation_check as tc  # noqa: E402  (bounded puts tools/ on the path)
 
 static = "--static" in sys.argv
@@ -790,6 +791,171 @@ def run_static_check():
     check("and no perturbation is tried, so it is not called vacuous", v["status"] == "pass", str(v))
 
 
+PM_DEF = """/-- [lss::f] -/
+@[global_simps]
+def f (x : Std.U32) : Result Std.U32 := do
+  massert (x < 10#u32)
+  -- a comment: x + 1
+  x + 1#u32"""
+PM_EXACT = "∀ (x : Std.U32), x.val < 10 → f x ⦃ r => r.val = x.val + 1 ⦄"
+PM_WEAK = "∀ (x : Std.U32), x.val < 10 → f x ⦃ _ => True ⦄"
+
+
+class PrecisionLean:
+    """bounded._Lean for precision: `f` and its mutants run in Python, read from their
+    text (`massert (<cond>)` then `<expr>`); a statement's precondition is `x.val < 10`
+    if it says so, its postcondition `r.val = x.val + 1` or True. a mutant with `%`
+    does not elaborate: Lean reports the error on its line and, recovering, still
+    evaluates it; one with `/` runs out of time."""
+    def __init__(self):
+        self.crate, self.helpers, self.sent, self.timeouts = "C", "", [], []
+
+    def __call__(self, checker, project_dir):
+        return self
+
+    @staticmethod
+    def _run(defn, x):
+        cond, expr = re.search(r"massert \((.*)\)\n(?:.*\n)*?\s*([^-\n][^\n]*)$", defn).groups()
+        py = {}
+        for k, e in (("c", cond), ("e", expr)):
+            py[k] = re.sub(r"#u32", "", e).replace("≠", "!=").replace(" = ", " == ").replace("/", "//")
+        if not eval(py["c"], {}, {"x": x}):
+            return "fail", None
+        return "ok", eval(py["e"], {}, {"x": x}) % 2 ** 32
+
+    def _rows(self, defn, stmt, rows):
+        out = []
+        for (x,) in rows:
+            if "x.val < 10 →" in stmt and not x < 10 or "x.val < 3 →" in stmt and not x < 3:
+                out.append({"outcome": "discard"})
+                continue
+            o, v = self._run(defn, x)
+            if o == "fail":
+                out.append({"outcome": "fail", "value": "panic"})
+            else:
+                good = v == x + 1 if "x.val + 1" in stmt else v == x + 2 if "x.val + 2" in stmt else True
+                out.append({"outcome": "holds" if good else "violates", "value": json.dumps(str(v))})
+        return out
+
+    def plan(self, stmt):
+        return _plan(free=[{"name": "x", "type": "Aeneas.Std.U32", "ir": ["int", "Std.U32"]}]), ""
+
+    def eval(self, stmt, args, ret, rows, alone=True):
+        return {"kind": "spec", "rows": self._rows(PM_DEF, stmt, rows)}, ""
+
+    def run(self, text, timeout=None):
+        self.sent.append(text)
+        self.timeouts.append(timeout)
+        defn = text.split("\nlss_eval_spec")[0]
+        if "/" in defn.replace("/-", "").replace("-/", ""):
+            return None, "timeout"
+        # an error on a later line (an evaluation command's) does not make the mutant stillborn
+        out = [":4:2: error: failed to synthesize HMod" if "%" in defn else ":9:0: error: an evaluation's own error"]
+        for m in re.finditer(r'lss_eval_spec (\S+) crate:\S+ stmt:"((?:[^"\\]|\\.)*)" .* rows:(\[.*\])$', text, re.M):
+            rows = [[int(n)] for n in re.findall(r'"(\d+)#u32"', m.group(3))]
+            body = {"tag": m.group(1), "ok": True, "kind": "spec", "rows": self._rows(defn, m.group(2), rows)}
+            out.append("LSS_EVAL " + json.dumps(body))
+        return "\n".join(out), ""
+
+
+def _measure(specs, cap=precision.MAX_MUTANTS):
+    old, fake = bounded._Lean, PrecisionLean()
+    bounded._Lean = fake  # type: ignore[assignment]
+    try:
+        return precision.measure(None, "/p", "f", PM_DEF, specs, cap=cap), fake
+    finally:
+        bounded._Lean = old
+
+
+def run_static_precision():
+    print("=== static: precision, the mutants proved specs rule out ===")
+    ms = precision.mutants(PM_DEF)
+    whats = [w for w, _ in ms]
+    check("a relational operator gets the three replacements that subsume the rest: `<` by `<=`, `≠` and False",
+          {"`<` -> `<=` in `massert (x < 10#u32)`", "`<` -> `≠` in `massert (x < 10#u32)`",
+           "`x < 10#u32` -> `False` in `massert (x < 10#u32)`"} <= set(whats), str(whats))
+    check("an arithmetic operator gets every other one", [w.split("`")[3] for w in whats if w.startswith("`+`")]
+          == ["-", "*", "/", "%"], str(whats))
+    check("a literal 1 becomes 0, any other n becomes n + 1",
+          {"`1#u32` -> `0#u32` in `x + 1#u32`", "`10#u32` -> `11#u32` in `massert (x < 10#u32)`"} <= set(whats),
+          str(whats))
+    check("nothing in a comment, the header or the doc comment is mutated, and a lone variable has nothing to "
+          "be replaced by", len(ms) == 9 and all("comment" not in w for w in whats), str(whats))
+    check("a mutant is the def alone, no doc comment or attribute, one place changed",
+          ms[0][1] == PM_DEF.split("\n", 2)[2].replace("x < 10", "x <= 10", 1),
+          ms[0][1])
+    loop = ("def g (it : Std.U32) (a : Std.U32) : Result Std.U32 := do\n  let (o, it1) ← h it\n"
+            "  match o with\n  | none => ok a\n  | some i =>\n    let b ← k a i\n    g it1 b\npartial_fixpoint")
+    lw = [w for w, _ in precision.mutants(loop)]
+    check("a variable's use is replaced by every other variable bound before it, never at its binding",
+          "`a` -> `it` in `| none => ok a`" in lw and "`a` -> `o` in `| none => ok a`" in lw
+          and "`it1` -> `it` in `g it1 b`" in lw and "`b` -> `i` in `g it1 b`" in lw
+          and not any(w.startswith("`o` -> `it1` in `let") or "-> `b` in `let b" in w for w in lw)
+          and not any("-> `b`" in w and "k a i" in w for w in lw), str(lw))
+    check("the call alone, from the def's binders", precision.call_only(PM_DEF, "f") == "∀ (x : Std.U32), f x ⦃ _ => True ⦄"
+          and precision.call_only("def c : Result Std.U32 := ok 1#u32", "c") == "c ⦃ _ => True ⦄")
+    check("a statement is renamed bare or under the crate's namespace, never a longer name",
+          precision.rename("C.m.f x ⦃ r => r = m.f' x ∧ m.f_y = m.f ⦄", "m.f", "m.f_lssm1")
+          == "m.f_lssm1 x ⦃ r => r = m.f' x ∧ m.f_y = m.f_lssm1 ⦄")
+    h = {"outcome": "holds", "value": '"1"'}
+    check("a mutant differs where the function returns and the mutant fails, diverges or returns another value; "
+          "never where the function itself fails",
+          precision.differs(h, {"outcome": "fail"}) and precision.differs(h, {"outcome": "div"})
+          and precision.differs(h, {"outcome": "holds", "value": '"2"'}) and not precision.differs(h, dict(h))
+          and not precision.differs({"outcome": "fail"}, h))
+
+    r, fake = _measure([PM_EXACT])
+    check("the exact spec kills every mutant certified wrong: False, - , *, 1 -> 0",
+          r["certified"] == 4 and r["killed"] == 4 and r["survivors"] == [], str(r))
+    check("a mutant that only changes what the function rejects is not certified (<=, ≠, 10 -> 11)",
+          r["not_shown_to_differ"] == 3, str(r))
+    check("one that does not elaborate is stillborn, one that runs out of time is counted apart; both are tried",
+          r["stillborn"] == 1 and r["timed_out"] == 1 and r["mutants"] == 9 and r["measured"] == 8, str(r))
+    check("one command per mutant, after one for the function's own copy: its def, the call, every spec, renamed",
+          len(fake.sent) == 10 and fake.sent[0].startswith("def f_lssmc (x : Std.U32)")
+          and all(t.count("lss_eval_spec") == 2 and "f_lssm" in t.split("lss_eval_spec")[2]
+                  for t in fake.sent if "%" not in t.split("lss_eval_spec")[0]), fake.sent[0][:400])
+    check("the copy differs from nothing and no spec kills it; evaluation agrees with every proved spec",
+          r["copy_differs_or_killed"] is False and r["proved_specs_violated"] == 0, str(r))
+    check("the copy runs with an evaluation's limit, each mutant with SLOWER times the copy's time, at least "
+          "MIN_SECONDS", fake.timeouts[0] == bounded.EVAL_TIMEOUT and set(fake.timeouts[1:]) == {precision.MIN_SECONDS},
+          str(fake.timeouts))
+    r, _ = _measure([PM_WEAK])
+    check("a spec that only promises a result kills only the mutant that fails; the rest survive, named",
+          r["certified"] == 4 and r["killed"] == 1 and len(r["survivors"]) == 3
+          and r["kills_by_spec"] == {PM_WEAK: 1}, str(r))
+    r, _ = _measure([PM_EXACT, "∀ (x : Std.U32), x.val < 3 → f x ⦃ r => r.val = x.val + 2 ⦄"])
+    lines = precision.summary({"f": r})
+    check("a proved spec evaluation finds false on the function itself is flagged: no kill can be trusted then",
+          r["proved_specs_violated"] == 1 and lines[-1].startswith("  WARNING: evaluation contradicts") , str(lines))
+    r, _ = _measure([PM_EXACT], cap=3)
+    check("at most `cap` mutants that elaborate are measured, the order seeded",
+          r["measured"] == 3 and r == _measure([PM_EXACT], cap=3)[0], str(r))
+    lines = precision.summary({"f": _measure([PM_WEAK])[0], "g": {"skipped": "a generic function"},
+                               "h": dict(_measure([PM_WEAK])[0], certified=0, killed=0)})
+    check("the summary: killed / certified, the mean over functions, functions with no certified mutant and "
+          "those not measured apart",
+          lines[0] == "precision: proved specs kill 1 of 4 certified mutants (25%); mean over functions 25%"
+          and lines[1].startswith("  mutants: 16 measured of 18; stillborn 2; ran out of time 2;")
+          and lines[2] == "  no certified mutant: h" and lines[3] == "  not measured: g (a generic function)", str(lines))
+
+    import tempfile
+    d = tempfile.mkdtemp()
+    with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"units": ["rust_m_f@cr"]}, f)
+    with open(os.path.join(d, "journal-cr-d001-w0.jsonl"), "w", encoding="utf-8") as f:
+        for e in [{"project": "/p", "stmt": "S1", "unit": "cr.m.f"}, {"project": "/p", "stmt": "S1", "unit": "cr.m.f"},
+                  {"project": "/p", "stmt": "H", "unit": "cr.m.f", "helper": True},
+                  {"project": "/p", "stmt": "S9", "unit": "cr.m.callee"}]:
+            f.write(json.dumps(e) + "\n")
+        f.write('{"project": "/p", "stmt": "S2", "un')
+    with open(os.path.join(d, "journal-cr-d002-w0.jsonl"), "w", encoding="utf-8") as f:
+        f.write(json.dumps({"project": "/p", "stmt": "S2", "unit": "cr.m.f"}) + "\n")
+    got = {u: (p, s) for u, (p, s) in precision._units(d).items()}
+    check("a tag's functions and their proved statements come from all its journals, once each, without "
+          "helpers, callees or a half-written line", got == {"cr.m.f": ("/p", ["S1", "S2"])}, str(got))
+
+
 def _lean_names(path):
     """every name a Lean file declares at top level (defs, theorems, instances, inductives, syntax)."""
     import re
@@ -1256,6 +1422,7 @@ def run_full():
 
     run_planted(checker)
     run_planted_iter(checker)
+    run_planted_precision(checker)
     run_eval_inputs(checker, rust_dir)
     run_suite_refutations(checker)
     run_suite_types(checker)
@@ -1417,16 +1584,6 @@ def run_suite_refutations(checker):
               and "with the loop still running" in v.get("kernel_why", ""), str(v)[:400])
 
 
-def _trivial(def_text, name):
-    """`∀ <the def's binders>, name <its explicit arguments> ⦃ _ => True ⦄` from an
-    Aeneas def `def <name> <binders> : Result <T> :=`."""
-    text = re.sub(r"--[^\n]*", " ", re.sub(r"/-.*?-/", " ", def_text, flags=re.DOTALL))
-    m = re.search(r"\bdef\s+\S+\s*(.*?)\s*:\s*(?:Aeneas\.)?(?:Std\.)?Result\b", text, re.DOTALL)
-    binders = " ".join(m.group(1).split()) if m else ""
-    args = [n for g in re.findall(r"\(([^():]+):", binders) for n in g.split()]
-    return f"∀ {binders}, {' '.join([name] + args)} ⦃ _ => True ⦄"
-
-
 def run_suite_types(checker):
     """types the sampler reads through: a const generic array's length, a crate's type
     aliases. on the suite's own crates, read-only."""
@@ -1448,7 +1605,7 @@ def run_suite_types(checker):
             continue
         g = callgraph.for_project(d)
         q = unit if unit in g.names else f"{g.crate}.{unit}"
-        stmt = _trivial(g.def_text(q) or "", unit)
+        stmt = precision.call_only(g.def_text(q) or "", unit)
         v = bounded.check_spec(checker, stmt, unit, d)
         # a loop whose bound is drawn large runs past its time on some input: the smaller ones were evaluated
         some = v["status"] == "timeout" and re.match(r"[1-9]\d* of \d+ inputs evaluated", v.get("detail") or "")
@@ -1620,6 +1777,83 @@ def run_planted_iter(checker):
         shutil.rmtree(d, ignore_errors=True)
 
 
+PLANTED_MUT_FUNS = """-- hand-written in the shape Aeneas generates, for LSS's tests
+import Aeneas
+open Aeneas Aeneas.Std Result ControlFlow Error
+
+/- You can remove the following line by using the CLI option `-all-computable`: -/
+noncomputable section
+
+namespace LssMut
+
+/-- [lss_mut::add_small] -/
+def add_small (a : Std.U32) (b : Std.U32) : Result Std.U32 := do
+  massert (a < 100#u32)
+  massert (b < 100#u32)
+  a + b
+
+/-- [lss_mut::count]: loop 0 -/
+@[rust_loop]
+def count_loop (it : core.ops.range.Range Std.Usize) (n : Std.U32) : Result Std.U32 := do
+  let (o, it1) ← core.iter.range.IteratorRange.next core.iter.range.StepUsize it
+  match o with
+  | none => ok n
+  | some _ =>
+    let n1 ← n + 1#u32
+    count_loop it1 n1
+partial_fixpoint
+
+end LssMut
+"""
+
+
+def run_planted_precision(checker):
+    """precision on a planted crate: the mutants of a function and of a loop, evaluated in
+    Lean, killed by an exact spec and mostly not by a weak one."""
+    print("=== full: precision, mutants evaluated in Lean ===")
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp()
+    try:
+        os.makedirs(os.path.join(d, "LssMut", "Code"))
+        with open(os.path.join(d, "LssMut", "Code", "Funs.lean"), "w", encoding="utf-8") as f:
+            f.write(PLANTED_MUT_FUNS)
+        decls = [{"kind": "function", "is_local": True, "lean_name": f"LssMut.{u}", "rust_name": f"lss_mut::{u}"}
+                 for u in ("add_small", "count_loop")]
+        with open(os.path.join(d, "rust-spec-synthesis.json"), "w", encoding="utf-8") as f:
+            json.dump({"import": "LssMut", "declarations": decls}, f)
+        add = PLANTED_MUT_FUNS.split("/-- [lss_mut::add_small] -/\n")[1].split("\n\n")[0]
+        loop = PLANTED_MUT_FUNS.split("/-- [lss_mut::count]: loop 0 -/\n")[1].split("\n\n")[0]
+        pre = "∀ (a b : Std.U32), a.val < 100 → b.val < 100 → add_small a b "
+        r = precision.measure(checker, d, "add_small", add, [pre + "⦃ r => r.val = a.val + b.val ⦄"])
+        check("the function's own copy runs, differs from nothing, no spec kills it, and evaluation agrees with "
+              "the spec", r.get("copy_differs_or_killed") is False and r.get("proved_specs_violated") == 0, str(r))
+        check("an exact spec kills every mutant shown to be wrong, and there are some",
+              r.get("certified", 0) >= 5 and r["killed"] == r["certified"], str(r))
+        check("a mutant that only widens what the function accepts is not certified, and none of the same-typed "
+              "ones is stillborn", r["not_shown_to_differ"] >= 1 and r["stillborn"] == 0, str(r))
+        w = precision.measure(checker, d, "add_small", add, [pre + "⦃ _ => True ⦄"])
+        check("a spec that only promises a result kills fewer of the same mutants, and names its survivors",
+              w.get("certified") == r["certified"] and w["killed"] < r["killed"]
+              and len(w["survivors"]) == w["certified"] - w["killed"], str(w))
+        spec = ("∀ (it : core.ops.range.Range Std.Usize) (n : Std.U32), it.start.val ≤ it.«end».val → "
+                "it.«end».val ≤ 20 → n.val ≤ 100 → count_loop it n ⦃ r => r.val = n.val + (it.«end».val - "
+                "it.start.val) ⦄")
+        old = precision.MIN_SECONDS
+        precision.MIN_SECONDS = 10  # a mutant that never ends (`it1` -> `it`) costs this, times timeout_scale
+        try:
+            lr = precision.measure(checker, d, "count_loop", loop, [spec], cap=12)
+        finally:
+            precision.MIN_SECONDS = old
+        check("a loop's mutants are evaluated with its recursion renamed; the exact spec kills those shown wrong",
+              lr.get("copy_differs_or_killed") is False and lr.get("certified", 0) >= 2
+              and lr["killed"] == lr["certified"], str(lr))
+        check("a variable replaced by one of another type (`it` -> `n`) does not elaborate: stillborn, though Lean "
+              "still adds the def with `sorry` in it", lr["stillborn"] >= 1, str(lr))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def planted_crate():
     """a crate written in Aeneas's shape: generic functions, a trait with an instance and
     one without, a tree, a backward function. returns its directory."""
@@ -1722,6 +1956,7 @@ run_static_run()
 run_static_synth()
 run_static_preamble()
 run_static_with_proof()
+run_static_precision()
 if not static:
     run_full()
 print()
