@@ -515,11 +515,13 @@ def _rec_form(tactic):
 def _aeneas_budget(tactic):
     """(heartbeats, seconds) for an aeneas-layer proof: hammer's own budget when the
     tactic calls hammer, a recursive theorem's (its termination proof too) when it is
-    one, so its admission, replay and modularity check get the same budget the proof
-    itself had."""
+    one (`loop_heartbeats`), so its admission, replay and modularity check get the same
+    budget the proof itself had."""
     if HAMMER in tactic:
         return _lss_config.proof_cfg()["hammer_heartbeats"], max(90, _lss_config.server_cfg()["hammer_timeout"])
-    return _lss_config.proof_cfg()["aeneas_heartbeats"], 120 if _rec_form(tactic) else 90
+    if _rec_form(tactic):
+        return _lss_config.proof_cfg()["loop_heartbeats"], 120
+    return _lss_config.proof_cfg()["aeneas_heartbeats"], 90
 
 
 def _aeneas_layer_text():

@@ -724,6 +724,10 @@ def run_static_rec_loop():
     check("a proof with no termination_by is admitted in the form it was proved in, binders before the colon",
           pr.proved and "theorem lss_admitted_0 (iter : core.ops.range.Range Std.Usize)" in admit
           and "termination_by" not in admit and state["admitted"], admit[:300])
+    check("a loop's recursive theorem gets loop_heartbeats (1000000), its admission the same; other proofs keep "
+          "aeneas_heartbeats", "heartbeats:1000000" in proof and "heartbeats:1000000" in admit
+          and lean._aeneas_budget("lss_spec_form\n  step*")[0] == lss_config.proof_cfg()["aeneas_heartbeats"],
+          proof[-200:])
     check("a recursive theorem's admission gets the time its proof had",
           lean._aeneas_budget(state["admitted"][0][2] if state["admitted"] else "")[1] == 120 and "intros" in proof)
 
