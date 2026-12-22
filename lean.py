@@ -344,11 +344,38 @@ AENEAS_VALUES = "\n  all_goals (try simp only [Aeneas.Std.UScalar.eq_equiv, Aene
 # simp_lists [*], then agrind, grind, scalar_tac. the plain `simp` of AENEAS_CLOSE rewrites
 # `r[x]!` to `(↑r)[x]?.getD default` (List.getElem!_eq_getElem?_getD) and the loop's own
 # hypothesis, stated with `r[x]!`, no longer matches; Aeneas switches that lemma and
-# getElem!_pos off for the same reason (Tactic/Setup.lean, #setup_aeneas_simps)
+# getElem!_pos off for the same reason (Tactic/Setup.lean, #setup_aeneas_simps). a read
+# with its bound proof, `l[i]` as Array.index_usize's spec leaves it, is bridged to `l[i]!`
+# by rw first: simp cannot rewrite inside `Array U16 256#usize`, whose `256#usize` carries a
+# proof that is not type-correct at simp's transparency, so its simp line leaves such reads
+# as they are; rw's side goal (the bound) closes by scalar_tac
 _GETELEM = "-List.getElem!_eq_getElem?_getD, -getElem!_pos, List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq"
-LOOP_CLOSE = ("all_goals (try simp only [List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq] at *)\n  "
+LOOP_CLOSE = ("all_goals (try (rw [List.Inhabited_getElem_eq_getElem!] at *; all_goals (try scalar_tac)))\n  "
+              "all_goals (try simp only [List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq] at *)\n  "
               "all_goals (try simp_lists [*])\n  all_goals (try split_conjs)\n  all_goals first | (agrind; done) "
               f"| (grind; done) | (scalar_tac; done) | (simp_all [{_GETELEM}]; done)")
+# a cast whose value fits keeps that value through step*: Aeneas leaves
+# UScalar.cast_inBounds_spec out of the step set (Std/Scalar/Casts.lean), so step* writes a
+# loop body's `lift (UScalar.cast .U16 x)` as a bare cast and a value spec of the loop has
+# nothing to close on. SymCrypt's own proofs turn it on locally (`attribute [local step]`),
+# as the loop route does around every command that checks one of its proofs
+LOOP_STEPS = "attribute [local step] Aeneas.Std.UScalar.cast_inBounds_spec"
+
+
+def _loop_scope(tactic, text):
+    """`text`, the commands that check a proof by `tactic`, inside a section with the loop
+    route's local step lemmas when `tactic` is the loop route's (its proof, admission and
+    replay alike); `text` as it is otherwise."""
+    return f"section\n{LOOP_STEPS}\n{text}\nend\n" if _rec_form(tactic) else text
+
+
+# reads in one form in a goal and its hypotheses: AENEAS_CLOSE's goal-only `simp` rewrites a
+# goal's `r[x]!` to `(↑r)[x]?.getD default`, while a step lemma's result, now a hypothesis,
+# keeps `r[j]!` for the same array, so grind never applies it to x (a loop's value spec, as
+# a hypothesis over every j, then fails to give a narrower spec of the same loop). an array
+# read becomes a list read `(↑r)[x]!` everywhere first
+READS = "all_goals (try simp only [Aeneas.Std.Array.getElem!_Nat_eq] at *)"
+
 # what a recursive call's measure drops by, tried in this order (SymCrypt's own loop proofs:
 # scalar_decr_tac 33 times, agrind 9); none means Lean's own decreasing_by
 DECREASING = ("\ndecreasing_by all_goals scalar_decr_tac", "\ndecreasing_by all_goals (decreasing_by_preprocess; agrind)")
@@ -500,11 +527,13 @@ def _rec_form(tactic):
 def _aeneas_budget(tactic):
     """(heartbeats, seconds) for an aeneas-layer proof: hammer's own budget when the
     tactic calls hammer, a recursive theorem's (its termination proof too) when it is
-    one, so its admission, replay and modularity check get the same budget the proof
-    itself had."""
+    one (`loop_heartbeats`), so its admission, replay and modularity check get the same
+    budget the proof itself had."""
     if HAMMER in tactic:
         return _lss_config.proof_cfg()["hammer_heartbeats"], max(90, _lss_config.server_cfg()["hammer_timeout"])
-    return _lss_config.proof_cfg()["aeneas_heartbeats"], 120 if _rec_form(tactic) else 90
+    if _rec_form(tactic):
+        return _lss_config.proof_cfg()["loop_heartbeats"], 120
+    return _lss_config.proof_cfg()["aeneas_heartbeats"], 90
 
 
 def _aeneas_layer_text():
@@ -1029,8 +1058,8 @@ class LeanChecker:
         if _rec_form(tactic):  # a recursive theorem (try_rec_loop): its binders before the colon
             binders, rest, _ = stmt_binders(stmt)
             head = f"theorem {name} {' '.join(f'({n} : {t})' for n, t in binders)} : {rest}"
-        text = (hide + proof_check_call(f"{head} := by\n  {tactic}", name, heartbeats) +
-                restore + f"\nlss_register_step {name}")
+        text = (_loop_scope(tactic, hide + proof_check_call(f"{head} := by\n  {tactic}", name, heartbeats) + restore)
+                + f"\nlss_register_step {name}")
         r = server.check(text, timeout=timeout, env=state["env"])
         self.lean_calls += 1
         combined = (r.stdout or "") + (r.stderr or "")
@@ -1228,7 +1257,7 @@ class LeanChecker:
         if not state["ok"] or unit not in state["active"]:
             return ProofResult(proved=False, method="", error="no proved spec of the function to start from")
         tactic = (f"lss_spec_form\n  try subst_vars{unfold_constants(g, [unit])}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}"
-                  f"\n  {AENEAS_CLOSE}")
+                  f"\n  {READS}\n  {AENEAS_CLOSE}")
         heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
         server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
         r = server.check(proof_check_call(f"theorem _aeneas_o : {candidate_stmt} := by\n  {tactic}", "_aeneas_o",
@@ -1279,8 +1308,9 @@ class LeanChecker:
         last = ""
         for shape in shapes:
             for end in ends:
-                r = server.check(hide + proof_check_call(f"theorem _aeneas_r {head} : {rest} := by\n  {shape}{end}",
-                                                         "_aeneas_r", heartbeats), timeout=timeout, env=state["env"])
+                r = server.check(_loop_scope(shape, hide + proof_check_call(
+                    f"theorem _aeneas_r {head} : {rest} := by\n  {shape}{end}", "_aeneas_r", heartbeats)),
+                    timeout=timeout, env=state["env"])
                 self.lean_calls += 1
                 v = parse_proof_verdicts((r.stdout or "") + (r.stderr or "")).get("_aeneas_r") or {}
                 events.emit("attempt", unit=func_name, candidate_id=candidate_id, label="r", stage=v.get("stage"),

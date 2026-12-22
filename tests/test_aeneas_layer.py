@@ -208,6 +208,11 @@ ORDER_PAIR_GOAL = "forall (p : records.Pair), exists r, records.order_pair p = o
 SWAP_HOARE = "forall (p : records.Pair), records.swap p ⦃ r => r.first = p.second ∧ r.second = p.first ⦄"
 SWAP_HOARE_HALF1 = "forall (p : records.Pair), records.swap p ⦃ r => r.first = p.second ⦄"
 SWAP_HOARE_HALF2 = "forall (p : records.Pair), records.swap p ⦃ r => r.second = p.first ⦄"
+# a spec with fewer binders that says nothing (an empty loop's, in spirit) and one with more that
+# says what a caller needs
+SWAP_HOARE_WEAK = "forall (p : records.Pair), records.swap p ⦃ _ => True ⦄"
+SWAP_HOARE_HYP = ("forall (p : records.Pair) (h : p.first = p.first), "
+                  "records.swap p ⦃ r => r.first = p.second ∧ r.second = p.first ⦄")
 
 
 def _parse_steps(text):
@@ -249,6 +254,33 @@ def run_full():
     def run(label, extra, timeout=90):
         r = server.check(base + extra, timeout=timeout)
         return r
+
+    # a read with its bound proof (`l[i]`, as Array.index_usize's spec leaves it) against a
+    # hypothesis on reads written `l[j]!`: simp cannot rewrite inside `Array U16 256#usize`,
+    # rw can, and the loop closer does it first
+    r = run("read bridge", f"""
+theorem t_read_bridge (pe_dst : Std.Array U16 256#usize) (iter : core.ops.range.Range Usize)
+    (h1 : iter.end.val ≤ 256) (hlt : iter.start.val < iter.end.val) (H : ∀ j < 256, (pe_dst.val[j]!).val < 3329)
+    (h : iter.start.val < pe_dst.val.length) : (pe_dst.val[iter.start.val]'h).val < 3329 := by
+  {lean.LOOP_CLOSE}
+""")
+    check("the loop closer closes a read with its bound proof from a hypothesis on reads written [j]!",
+          r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or "")),
+          ((r.stdout or "") + (r.stderr or ""))[:400])
+
+    # a step lemma's result over every index, stated on array reads `r[j]!`, and a goal at one
+    # index that needs arithmetic (simp_all alone does not close it): the own-spec route puts
+    # reads in one form, goal and hypotheses alike, before AENEAS_CLOSE
+    r = run("one read form", f"""
+theorem t_one_read_form (r s : Std.Array U16 256#usize) (x : Nat) (hx : x < 256)
+    (H : ∀ j < 256, (r[j]!).val = (s[j]!).val * 1353 * 169 % 3329) :
+    (r[x]!).val = (s[x]!).val * 2285 % 3329 := by
+  {lean.READS}
+  {lean.AENEAS_CLOSE}
+""")
+    check("a fact over every index closes a goal at one index once reads are in one form",
+          r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or "")),
+          ((r.stdout or "") + (r.stderr or ""))[:400])
 
     # the shapes SymCrypt's mont_mul leaves: a masked value times a constant, with the
     # mask in the goal or, as step* leaves it, in an assumption on values; and a
@@ -444,8 +476,8 @@ theorem order_pair_both_halves : {ORDER_PAIR_GOAL} := by
     check("swap halves: LSS_STEP reports combined",
           any(s.get("action") == "combined" for s in steps), str(steps))
 
-    # different binders, both orders: the spec with fewer binders stays the active
-    # @[step] lemma either way (ties keep the old one), and LSS_STEP says so.
+    # different binders, both orders: the two are merged into one active @[step] lemma
+    # (each spec's result under its own hypotheses), and LSS_STEP says so.
     r = run("different binders: fewer first, then more", f"""
 theorem swap_fewer_a : {SWAP_EX} := by
   lss_spec_form
@@ -464,12 +496,13 @@ theorem order_pair_fewer_then_more : {ORDER_PAIR_GOAL} := by
   lss_spec_form
   unfold records.order_pair
   step*
+  {lean.AENEAS_CLOSE}
 """)
     check("different binders (fewer, more): caller still proves", r.rc == 0, (r.stderr or "")[:300])
     steps = _parse_steps(r.stderr)
-    check("different binders (fewer, more): LSS_STEP keeps the fewer-binder lemma active",
-          any(s.get("action") == "kept_old" and s.get("active") == "swap_fewer_a.step" for s in steps),
-          str(steps))
+    check("different binders (fewer, more): LSS_STEP reports the two merged, the merged lemma active",
+          any(s.get("action") == "merged" and s.get("active") == "swap_more_a.comb"
+              and s.get("replaced") == "swap_fewer_a.step" for s in steps), str(steps))
 
     r = run("different binders: more first, then fewer", f"""
 theorem swap_more_b : {SWAP_DIFF_BINDER} := by
@@ -489,12 +522,32 @@ theorem order_pair_more_then_fewer : {ORDER_PAIR_GOAL} := by
   lss_spec_form
   unfold records.order_pair
   step*
+  {lean.AENEAS_CLOSE}
 """)
     check("different binders (more, fewer): caller still proves", r.rc == 0, (r.stderr or "")[:300])
     steps = _parse_steps(r.stderr)
-    check("different binders (more, fewer): LSS_STEP activates the fewer-binder lemma",
-          any(s.get("action") == "kept_new" and s.get("active") == "swap_fewer_b.step" for s in steps),
-          str(steps))
+    check("different binders (more, fewer): LSS_STEP reports the two merged, the merged lemma active",
+          any(s.get("action") == "merged" and s.get("active") == "swap_fewer_b.comb"
+              and s.get("replaced") == "swap_more_b.step" for s in steps), str(steps))
+
+    # the case the merge is for: a spec with fewer binders that says nothing would win the
+    # old rule (fewer binders stays active) over the one a caller needs, in either order
+    for order, (a, b) in (("weak first", ("weak", "hyp")), ("strong first", ("hyp", "weak"))):
+        thm = {"weak": ("swap_w", SWAP_HOARE_WEAK, ""), "hyp": ("swap_h", SWAP_HOARE_HYP, "  intro p h\n")}
+        text = "".join(f"theorem {thm[k][0]}_{i} : {thm[k][1]} := by\n{thm[k][2]}  lss_spec_form\n"
+                       f"  unfold records.swap\n  step*\nlss_register_step {thm[k][0]}_{i}\n\n"
+                       for i, k in enumerate((a, b)))
+        r = run(f"a weak spec with fewer binders, {order}", text + f"""
+theorem order_pair_{a}_{b} : {ORDER_PAIR_GOAL} := by
+  lss_spec_form
+  unfold records.order_pair
+  step*
+  {lean.AENEAS_CLOSE}
+""")
+        steps = _parse_steps(r.stderr)
+        check(f"a spec with fewer binders that says nothing does not displace the one a caller needs ({order}): "
+              "merged, and the caller proves", r.rc == 0 and any(s.get("action") == "merged" for s in steps),
+              (r.stderr or "")[:400] + str(steps))
 
     r = run("multiple specs, weak then strong", f"""
 theorem swap_weak_t3b : {SWAP_EX_TRUE} := by

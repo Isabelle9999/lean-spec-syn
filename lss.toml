@@ -47,6 +47,11 @@ memory_fraction = 0.4
 [proof]
 aeneas_layer = true
 aeneas_heartbeats = 200000
+# heartbeats for a loop's recursive theorem (its proof, admission and replay): Lean counts
+# one budget per theorem, every tactic in it sharing it, and a value spec of a loop that
+# calls a spec'd function (step* through the call, then the closers on every index) needs
+# more than the default; SymCrypt's own proofs of these loops set maxHeartbeats 1000000
+loop_heartbeats = 1000000
 # "local" keeps hammer off leanpremise.net (Hammer/Tactic.lean's own default
 # falls back to it anyway, but only after trying the cloud selector first);
 # "cloud" leaves hammer's own default alone.

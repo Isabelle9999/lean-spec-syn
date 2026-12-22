@@ -184,6 +184,79 @@ theorem lss_spec_and {a} {m : Aeneas.Std.Result a} {p q : a → Prop}
   simp only [Aeneas.Std.Result.ok.injEq] at hy'
   exact Aeneas.Std.WP.exists_imp_spec ⟨y, hy, hpy, hy' ▸ hqy⟩
 
+-- H1 → spec m p and H2 → spec m q give H1 ∨ H2 → spec m (fun r => (H1 → p r) ∧ (H2 → q r)):
+-- a call has one result, so under either hypothesis it is the result both specs describe
+-- (Hoare logic's conjunction, disjunction and consequence rules). lss_register_step merges
+-- two specs of a call whose hypotheses differ through it
+theorem lss_spec_or {a} {m : Aeneas.Std.Result a} {H1 H2 : Prop} {p q : a → Prop}
+    (h1 : H1 → Aeneas.Std.WP.spec m p) (h2 : H2 → Aeneas.Std.WP.spec m q) (h : H1 ∨ H2) :
+    Aeneas.Std.WP.spec m (fun r => (H1 → p r) ∧ (H2 → q r)) := by
+  have hy : ∃ y, m = Aeneas.Std.Result.ok y := by
+    rcases h with k | k
+    · obtain ⟨y, hy, _⟩ := Aeneas.Std.WP.spec_imp_exists (h1 k)
+      exact ⟨y, hy⟩
+    · obtain ⟨y, hy, _⟩ := Aeneas.Std.WP.spec_imp_exists (h2 k)
+      exact ⟨y, hy⟩
+  obtain ⟨y, hy⟩ := hy
+  refine Aeneas.Std.WP.exists_imp_spec ⟨y, hy, ?_⟩
+  refine ⟨?_, ?_⟩
+  · intro k
+    obtain ⟨y', hy', hp⟩ := Aeneas.Std.WP.spec_imp_exists (h1 k)
+    rw [hy] at hy'
+    simp only [Aeneas.Std.Result.ok.injEq] at hy'
+    exact hy' ▸ hp
+  · intro k
+    obtain ⟨y', hy', hq⟩ := Aeneas.Std.WP.spec_imp_exists (h2 k)
+    rw [hy] at hy'
+    simp only [Aeneas.Std.Result.ok.injEq] at hy'
+    exact hy' ▸ hq
+
+-- a spec's Prop binders as one hypothesis `h₁ ∧ (h₂ ∧ (… ∧ True))`
+open Lean in
+def lssConj (ts : Array Expr) : Expr :=
+  ts.foldr (fun t acc => mkAnd t acc) (mkConst ``True)
+
+-- a proof of each conjunct of lssConj's hypothesis, from a proof `h` of it
+open Lean Meta in
+def lssProjs (h : Expr) (n : Nat) : MetaM (Array Expr) := do
+  let mut out := #[]
+  let mut cur := h
+  for _ in [0:n] do
+    out := out.push (← mkAppM ``And.left #[cur])
+    cur ← mkAppM ``And.right #[cur]
+  return out
+
+-- the active lemma `old` and a new spec of the same call (`proof : spec m q` under the new
+-- theorem's binders `fvars`), merged by lss_spec_or into `∀ args, H_old ∨ H_new →
+-- spec m (fun r => (H_old → p r) ∧ (H_new → q r))`: args the new spec's binders that are not
+-- Prop, each H a spec's Prop binders as one hypothesis (lssConj). returns (proof, type),
+-- closed over args. throws when old's call does not unify with new's, or a binder of old
+-- is neither fixed by the call nor a Prop
+open Lean Meta in
+def lssMergeSpecs (oldName : Name) (fvars : Array Expr) (proof : Expr) : MetaM (Expr × Expr) := do
+  let newTy ← inferType proof
+  let args ← fvars.filterM fun v => return !(← isProp (← inferType v))
+  let hyps ← fvars.filterM fun v => return (← isProp (← inferType v))
+  let fNew ← withLocalDeclD `h (lssConj (← hyps.mapM inferType)) fun h => do
+    mkLambdaFVars #[h] (proof.replaceFVars hyps (← lssProjs h hyps.size))
+  let oldCi ← getConstInfo oldName
+  let (ms, _, oldCore) ← forallMetaTelescope oldCi.type
+  unless oldCore.isAppOfArity ``Aeneas.Std.WP.spec 3 && newTy.isAppOfArity ``Aeneas.Std.WP.spec 3 do
+    throwError "not two specs"
+  unless ← isDefEq (oldCore.getArg! 1) (newTy.getArg! 1) do
+    throwError "not the same call"
+  let oldHyps ← ms.filterM fun mv => return !(← mv.mvarId!.isAssigned) && (← isProp (← inferType mv))
+  let hOld := lssConj (← oldHyps.mapM fun mv => do instantiateMVars (← inferType mv))
+  let fOld ← withLocalDeclD `h hOld fun h => do
+    for (mv, p) in oldHyps.zip (← lssProjs h oldHyps.size) do
+      mv.mvarId!.assign p
+    let e ← instantiateMVars (mkAppN (mkConst oldName (oldCi.levelParams.map mkLevelParam)) ms)
+    if e.hasExprMVar then throwError "a binder of the old spec the call does not fix"
+    mkLambdaFVars #[h] e
+  let merged ← mkAppM ``lss_spec_or #[fOld, fNew]
+  let ty ← instantiateMVars (← inferType merged)
+  return (← mkLambdaFVars args merged, ← mkForallFVars args ty)
+
 -- register a proved theorem as a @[step] lemma, so later step* calls (for this
 -- theorem's callers, in the same growing env) can use it without unfolding it: a
 -- Hoare triple as it stands, an ∃/equation shape through its spec-form
@@ -192,11 +265,15 @@ theorem lss_spec_and {a} {m : Aeneas.Std.Result a} {p q : a → Prop}
 -- the conversion is caught and logged the same way, since an uncaught error here
 -- would otherwise poison the whole (shared, growing) environment.
 --
--- keeps one active @[step] lemma per call (the AND of every spec proved for it),
--- since step* tries the newest-registered match first and uses the first one that
--- applies (Tactic/Step/Step.lean:1123-1134) -- so without this, registering a
--- second, weaker spec for a call already covered by a stronger one would starve
--- callers that need the stronger one. `ours` restricts the active-lemma search to
+-- keeps one active @[step] lemma per call that carries every spec proved for it, since
+-- step* tries the newest-registered match first and uses the first one that applies
+-- (Tactic/Step/Step.lean:1123-1134) -- so without this, registering a second, weaker spec
+-- for a call already covered by a stronger one would starve callers that need the
+-- stronger one. specs with the same binders are ANDed (lss_spec_and); specs whose
+-- hypotheses differ are merged (lssMergeSpecs: H_old ∨ H_new, each spec's result under its
+-- own hypothesis), so a spec with fewer hypotheses, an empty loop's say, no longer
+-- displaces a value spec with more. only when the two cannot be merged does the one with
+-- fewer binders stay active. `ours` restricts the active-lemma search to
 -- lemmas this elaborator itself made (names ending in .step or .comb), so Aeneas's
 -- own @[step] lemmas are never touched or replaced.
 open Lean Elab Command Meta in
@@ -264,15 +341,28 @@ elab "lss_register_step " id:ident : command => do
               Lean.Attribute.erase oldName `step
               logStep "combined" combName (some oldName)
             | none =>
-              -- different binders: fewer binders stays active (ties keep the old one)
-              let oldCi <- getConstInfo oldName
-              let oldArity <- forallTelescope oldCi.type fun ys _ => pure ys.size
-              if fvars.size < oldArity then
-                Lean.Attribute.add newName `step .missing .global
+              -- different binders: merged when the call is the same
+              let merged? ← try
+                let (mProof, mTy) ← lssMergeSpecs oldName fvars proof
+                let mName := declName ++ `comb
+                addDecl (.thmDecl (Lean.mkTheoremValEx mName ci.levelParams mTy mProof [mName]))
+                pure (some mName)
+              catch _ => pure none
+              match merged? with
+              | some mName =>
+                Lean.Attribute.add mName `step .missing .global
                 Lean.Attribute.erase oldName `step
-                logStep "kept_new" newName (some oldName)
-              else
-                logStep "kept_old" oldName none
+                logStep "merged" mName (some oldName)
+              | none =>
+                -- not mergeable: fewer binders stays active (ties keep the old one)
+                let oldCi <- getConstInfo oldName
+                let oldArity <- forallTelescope oldCi.type fun ys _ => pure ys.size
+                if fvars.size < oldArity then
+                  Lean.Attribute.add newName `step .missing .global
+                  Lean.Attribute.erase oldName `step
+                  logStep "kept_new" newName (some oldName)
+                else
+                  logStep "kept_old" oldName none
   catch _ =>
     logWarning m!"LSS_SKIP_STEP {declName}"
 

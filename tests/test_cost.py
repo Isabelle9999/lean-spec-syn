@@ -476,6 +476,8 @@ def run_static_attempts():
     check("a spec of a function that has a proved spec is tried from it: no unfold, its lemma left on",
           pr.proved and pr.method == "aeneas:o" and "unfold" not in o_code.split("theorem _aeneas_o", 1)[-1]
           and "attribute [-step]" not in o_code, f"{pr} {o_code[:300]}")
+    check("its reads are put in one form, goal and hypotheses alike, before AENEAS_CLOSE's goal-only simp",
+          "simp only [Aeneas.Std.Array.getElem!_Nat_eq] at *)\n  all_goals (try simp)\n" in o_code, o_code[-500:])
     admit = next((x["code"] for x in fake.sent if "name:lss_admitted_0 " in x["code"]), "")
     check("a spec proved from the function's own spec is admitted with that spec left on",
           admit and "attribute [-step]" not in admit and state["admitted"][-1][1] == stmt, admit[:300])
@@ -686,6 +688,13 @@ def run_static_rec_loop():
     check("the closers read l[i] as l[i]! and keep the getD and getElem!_pos rewrites off",
           "simp_lists [*]" in first and "(agrind; done)" in first and "-List.getElem!_eq_getElem?_getD" in first
           and "-getElem!_pos" in first and "all_goals (try simp)" not in first, first[-600:])
+    check("the loop closer bridges a read with its bound proof to `[i]!` by rw first, before its simp line",
+          "rw [List.Inhabited_getElem_eq_getElem!] at *; all_goals (try scalar_tac)" in first
+          and first.index("rw [List.Inhabited_getElem_eq_getElem!] at *")
+          < first.index("all_goals (try simp only [List.Inhabited_getElem_eq_getElem!"), first[-700:])
+    check("every loop proof is checked in a section that turns on the cast-in-range step lemma",
+          all(c.startswith("section\nattribute [local step] Aeneas.Std.UScalar.cast_inBounds_spec\n")
+              and c.rstrip().endswith("\nend") for c in sent), first[:200])
     ends = [c.rsplit(":= by", 1)[-1].split("\ntermination_by", 1)[-1] if "termination_by" in c else "" for c in sent]
     check("each measure is tried with scalar_decr_tac, then agrind, then Lean finds one; both shapes",
           len(sent) == 2 * (2 * 2 + 1) and ends[0].startswith(" iter.end.val - iter.start.val\ndecreasing_by all_goals scalar_decr_tac")
@@ -702,6 +711,12 @@ def run_static_rec_loop():
           pr.proved and pr.method == "aeneas:r" and "theorem lss_admitted_0 (iter : core.ops.range.Range Std.Usize)" in admit
           and "termination_by iter.end.val - iter.start.val" in admit and "lss_register_step lss_admitted_0" in admit
           and state["admitted"] and state["admitted"][0][1] == stmt, admit[:300])
+    check("a proof that is not the loop route's is checked as it is, no section, no cast lemma",
+          lean._loop_scope("lss_spec_form\n  step*", "X") == "X")
+    check("its admission (and so its replay) checks it in the same section; the step lemma is registered "
+          "after the section ends, so the cast lemma stays local",
+          admit.startswith("section\nattribute [local step] Aeneas.Std.UScalar.cast_inBounds_spec\n")
+          and admit.index("\nend\n") < admit.index("lss_register_step lss_admitted_0"), admit[:300])
 
     def wins_bare(code):  # Lean finds the termination itself: no termination_by
         if "name:lss_admitted_0 " in code:
@@ -715,6 +730,10 @@ def run_static_rec_loop():
     check("a proof with no termination_by is admitted in the form it was proved in, binders before the colon",
           pr.proved and "theorem lss_admitted_0 (iter : core.ops.range.Range Std.Usize)" in admit
           and "termination_by" not in admit and state["admitted"], admit[:300])
+    check("a loop's recursive theorem gets loop_heartbeats (1000000), its admission the same; other proofs keep "
+          "aeneas_heartbeats", "heartbeats:1000000" in proof and "heartbeats:1000000" in admit
+          and lean._aeneas_budget("lss_spec_form\n  step*")[0] == lss_config.proof_cfg()["aeneas_heartbeats"],
+          proof[-200:])
     check("a recursive theorem's admission gets the time its proof had",
           lean._aeneas_budget(state["admitted"][0][2] if state["admitted"] else "")[1] == 120 and "intros" in proof)
 
@@ -1143,6 +1162,20 @@ def run_full_journal(rust_dir):
 
 
 SYMCRYPT = os.path.expanduser("~/lss_symcrypt")
+# a loop that stores a cast of a spec'd callee's result (pilot7's candidate, as the LLM wrote it)
+ADD_LOOP = ("∀ (iter : core.ops.range.Range Std.Usize) (pe_src2 : Array Std.U16 256#usize) "
+            "(pe_dst : Array Std.U16 256#usize), iter.end.val ≤ 256 → (∀ j : Nat, iter.start.val ≤ j → j < iter.end.val → "
+            "pe_dst[j]!.val < 3329 ∧ pe_src2[j]!.val < 3329) → mlkem.ntt.poly_element_add_in_place_loop iter pe_src2 "
+            "pe_dst ⦃ r => ∀ j : Nat, j < 256 → r[j]!.val = (if iter.start.val ≤ j ∧ j < iter.end.val then "
+            "(pe_dst[j]!.val + pe_src2[j]!.val) % 3329 else pe_dst[j]!.val) ⦄")
+ADD_LOOP_EMPTY = ("∀ (iter : core.ops.range.Range Std.Usize) (pe_src2 : Array Std.U16 256#usize) "
+                  "(pe_dst : Array Std.U16 256#usize), iter.end.val ≤ iter.start.val → "
+                  "mlkem.ntt.poly_element_add_in_place_loop iter pe_src2 pe_dst ⦃ r => r = pe_dst ⦄")
+ADD_LOOP_PROCESSED = ("∀ (iter : core.ops.range.Range Std.Usize) (pe_src2 : Array Std.U16 256#usize) "
+                      "(pe_dst : Array Std.U16 256#usize), iter.end.val ≤ 256 → (∀ j : Nat, iter.start.val ≤ j → "
+                      "j < iter.end.val → pe_dst[j]!.val < 3329 ∧ pe_src2[j]!.val < 3329) → "
+                      "mlkem.ntt.poly_element_add_in_place_loop iter pe_src2 pe_dst ⦃ r => ∀ j : Nat, "
+                      "iter.start.val ≤ j → j < iter.end.val → r[j]!.val = (pe_dst[j]!.val + pe_src2[j]!.val) % 3329 ⦄")
 LANE4_LOOP = ("∀ (iter : core.ops.range.Range Std.Usize) (self : sha3.keccak4x.Lane4) (other : sha3.keccak4x.Lane4) "
               "(r : Array Std.U64 4#usize), iter.end.val = 4 → iter.start.val ≤ 4 → sha3.keccak4x.Lane4.{f}_loop iter self "
               "other r ⦃ r' => ∀ (j : Nat), j < 4 → r'[j]! = (if j < iter.start.val then r[j]! else {op}) ⦄")
@@ -1188,6 +1221,18 @@ def run_full_symcrypt(checker):
                   any(s == stmt for _, s, _, _ in checker._aeneas_env_for(SYMCRYPT)["admitted"]))
     check("the formatter axiom is listed with the proof", any(a.endswith("core.fmt.Formatter") for a in pr.axioms or []),
           str(pr.axioms))
+    pr = checker.try_rec_loop(ADD_LOOP, "mlkem.ntt.poly_element_add_in_place_loop", SYMCRYPT)
+    check("a loop that stores a cast of its callee's result proves its value spec (the cast-in-range lemma on, "
+          "1000000 heartbeats, reads bridged)", pr.proved and pr.method == "aeneas:r", pr.error[:400])
+    unit = "mlkem.ntt.poly_element_add_in_place_loop"
+    pr = checker.try_aeneas(ADD_LOOP_EMPTY, unit, SYMCRYPT)
+    active = checker._aeneas_env_for(SYMCRYPT)["active"]
+    act = next((v for k, v in active.items() if k.endswith(unit)), "")
+    check("the loop's empty-range spec, with fewer hypotheses, is merged with its value spec, not put in its place",
+          pr.proved and act.endswith(".comb"), f"{pr.method} {pr.error[:200]} active={act}")
+    pr = checker.try_aeneas_own(ADD_LOOP_PROCESSED, unit, SYMCRYPT)
+    check("a narrower spec of the loop then follows from its proved ones, through the merged step lemma",
+          pr.proved and pr.method == "aeneas:o", pr.error[:400])
     for f, op in (("andnot", "(~~~ self[j]!) &&& other[j]!"), ("xor", "self[j]! ^^^ other[j]!")):
         pr = checker.try_rec_loop(LANE4_LOOP.format(f=f, op=op), f"sha3.keccak4x.Lane4.{f}_loop", SYMCRYPT)
         check(f"a loop Aeneas wrote as a recursive function ({f}_loop) is proved as a recursive theorem, "
