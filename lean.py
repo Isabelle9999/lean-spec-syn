@@ -344,9 +344,14 @@ AENEAS_VALUES = "\n  all_goals (try simp only [Aeneas.Std.UScalar.eq_equiv, Aene
 # simp_lists [*], then agrind, grind, scalar_tac. the plain `simp` of AENEAS_CLOSE rewrites
 # `r[x]!` to `(↑r)[x]?.getD default` (List.getElem!_eq_getElem?_getD) and the loop's own
 # hypothesis, stated with `r[x]!`, no longer matches; Aeneas switches that lemma and
-# getElem!_pos off for the same reason (Tactic/Setup.lean, #setup_aeneas_simps)
+# getElem!_pos off for the same reason (Tactic/Setup.lean, #setup_aeneas_simps). a read
+# with its bound proof, `l[i]` as Array.index_usize's spec leaves it, is bridged to `l[i]!`
+# by rw first: simp cannot rewrite inside `Array U16 256#usize`, whose `256#usize` carries a
+# proof that is not type-correct at simp's transparency, so its simp line leaves such reads
+# as they are; rw's side goal (the bound) closes by scalar_tac
 _GETELEM = "-List.getElem!_eq_getElem?_getD, -getElem!_pos, List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq"
-LOOP_CLOSE = ("all_goals (try simp only [List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq] at *)\n  "
+LOOP_CLOSE = ("all_goals (try (rw [List.Inhabited_getElem_eq_getElem!] at *; all_goals (try scalar_tac)))\n  "
+              "all_goals (try simp only [List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq] at *)\n  "
               "all_goals (try simp_lists [*])\n  all_goals (try split_conjs)\n  all_goals first | (agrind; done) "
               f"| (grind; done) | (scalar_tac; done) | (simp_all [{_GETELEM}]; done)")
 # a cast whose value fits keeps that value through step*: Aeneas leaves

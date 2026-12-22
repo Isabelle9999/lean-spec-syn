@@ -686,6 +686,10 @@ def run_static_rec_loop():
     check("the closers read l[i] as l[i]! and keep the getD and getElem!_pos rewrites off",
           "simp_lists [*]" in first and "(agrind; done)" in first and "-List.getElem!_eq_getElem?_getD" in first
           and "-getElem!_pos" in first and "all_goals (try simp)" not in first, first[-600:])
+    check("the loop closer bridges a read with its bound proof to `[i]!` by rw first, before its simp line",
+          "rw [List.Inhabited_getElem_eq_getElem!] at *; all_goals (try scalar_tac)" in first
+          and first.index("rw [List.Inhabited_getElem_eq_getElem!] at *")
+          < first.index("all_goals (try simp only [List.Inhabited_getElem_eq_getElem!"), first[-700:])
     check("every loop proof is checked in a section that turns on the cast-in-range step lemma",
           all(c.startswith("section\nattribute [local step] Aeneas.Std.UScalar.cast_inBounds_spec\n")
               and c.rstrip().endswith("\nend") for c in sent), first[:200])
@@ -1156,6 +1160,12 @@ def run_full_journal(rust_dir):
 
 
 SYMCRYPT = os.path.expanduser("~/lss_symcrypt")
+# a loop that stores a cast of a spec'd callee's result (pilot7's candidate, as the LLM wrote it)
+ADD_LOOP = ("∀ (iter : core.ops.range.Range Std.Usize) (pe_src2 : Array Std.U16 256#usize) "
+            "(pe_dst : Array Std.U16 256#usize), iter.end.val ≤ 256 → (∀ j : Nat, iter.start.val ≤ j → j < iter.end.val → "
+            "pe_dst[j]!.val < 3329 ∧ pe_src2[j]!.val < 3329) → mlkem.ntt.poly_element_add_in_place_loop iter pe_src2 "
+            "pe_dst ⦃ r => ∀ j : Nat, j < 256 → r[j]!.val = (if iter.start.val ≤ j ∧ j < iter.end.val then "
+            "(pe_dst[j]!.val + pe_src2[j]!.val) % 3329 else pe_dst[j]!.val) ⦄")
 LANE4_LOOP = ("∀ (iter : core.ops.range.Range Std.Usize) (self : sha3.keccak4x.Lane4) (other : sha3.keccak4x.Lane4) "
               "(r : Array Std.U64 4#usize), iter.end.val = 4 → iter.start.val ≤ 4 → sha3.keccak4x.Lane4.{f}_loop iter self "
               "other r ⦃ r' => ∀ (j : Nat), j < 4 → r'[j]! = (if j < iter.start.val then r[j]! else {op}) ⦄")
@@ -1201,6 +1211,9 @@ def run_full_symcrypt(checker):
                   any(s == stmt for _, s, _, _ in checker._aeneas_env_for(SYMCRYPT)["admitted"]))
     check("the formatter axiom is listed with the proof", any(a.endswith("core.fmt.Formatter") for a in pr.axioms or []),
           str(pr.axioms))
+    pr = checker.try_rec_loop(ADD_LOOP, "mlkem.ntt.poly_element_add_in_place_loop", SYMCRYPT)
+    check("a loop that stores a cast of its callee's result proves its value spec (the cast-in-range lemma on, "
+          "1000000 heartbeats, reads bridged)", pr.proved and pr.method == "aeneas:r", pr.error[:400])
     for f, op in (("andnot", "(~~~ self[j]!) &&& other[j]!"), ("xor", "self[j]! ^^^ other[j]!")):
         pr = checker.try_rec_loop(LANE4_LOOP.format(f=f, op=op), f"sha3.keccak4x.Lane4.{f}_loop", SYMCRYPT)
         check(f"a loop Aeneas wrote as a recursive function ({f}_loop) is proved as a recursive theorem, "

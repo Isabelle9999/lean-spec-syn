@@ -250,6 +250,19 @@ def run_full():
         r = server.check(base + extra, timeout=timeout)
         return r
 
+    # a read with its bound proof (`l[i]`, as Array.index_usize's spec leaves it) against a
+    # hypothesis on reads written `l[j]!`: simp cannot rewrite inside `Array U16 256#usize`,
+    # rw can, and the loop closer does it first
+    r = run("read bridge", f"""
+theorem t_read_bridge (pe_dst : Std.Array U16 256#usize) (iter : core.ops.range.Range Usize)
+    (h1 : iter.end.val ≤ 256) (hlt : iter.start.val < iter.end.val) (H : ∀ j < 256, (pe_dst.val[j]!).val < 3329)
+    (h : iter.start.val < pe_dst.val.length) : (pe_dst.val[iter.start.val]'h).val < 3329 := by
+  {lean.LOOP_CLOSE}
+""")
+    check("the loop closer closes a read with its bound proof from a hypothesis on reads written [j]!",
+          r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or "")),
+          ((r.stdout or "") + (r.stderr or ""))[:400])
+
     # the shapes SymCrypt's mont_mul leaves: a masked value times a constant, with the
     # mask in the goal or, as step* leaves it, in an assumption on values; and a
     # product of two bounded values
