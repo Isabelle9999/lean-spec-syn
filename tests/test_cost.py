@@ -476,6 +476,8 @@ def run_static_attempts():
     check("a spec of a function that has a proved spec is tried from it: no unfold, its lemma left on",
           pr.proved and pr.method == "aeneas:o" and "unfold" not in o_code.split("theorem _aeneas_o", 1)[-1]
           and "attribute [-step]" not in o_code, f"{pr} {o_code[:300]}")
+    check("its reads are put in one form, goal and hypotheses alike, before AENEAS_CLOSE's goal-only simp",
+          "simp only [Aeneas.Std.Array.getElem!_Nat_eq] at *)\n  all_goals (try simp)\n" in o_code, o_code[-500:])
     admit = next((x["code"] for x in fake.sent if "name:lss_admitted_0 " in x["code"]), "")
     check("a spec proved from the function's own spec is admitted with that spec left on",
           admit and "attribute [-step]" not in admit and state["admitted"][-1][1] == stmt, admit[:300])

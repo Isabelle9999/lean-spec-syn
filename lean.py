@@ -369,6 +369,13 @@ def _loop_scope(tactic, text):
     return f"section\n{LOOP_STEPS}\n{text}\nend\n" if _rec_form(tactic) else text
 
 
+# reads in one form in a goal and its hypotheses: AENEAS_CLOSE's goal-only `simp` rewrites a
+# goal's `r[x]!` to `(↑r)[x]?.getD default`, while a step lemma's result, now a hypothesis,
+# keeps `r[j]!` for the same array, so grind never applies it to x (a loop's value spec, as
+# a hypothesis over every j, then fails to give a narrower spec of the same loop). an array
+# read becomes a list read `(↑r)[x]!` everywhere first
+READS = "all_goals (try simp only [Aeneas.Std.Array.getElem!_Nat_eq] at *)"
+
 # what a recursive call's measure drops by, tried in this order (SymCrypt's own loop proofs:
 # scalar_decr_tac 33 times, agrind 9); none means Lean's own decreasing_by
 DECREASING = ("\ndecreasing_by all_goals scalar_decr_tac", "\ndecreasing_by all_goals (decreasing_by_preprocess; agrind)")
@@ -1250,7 +1257,7 @@ class LeanChecker:
         if not state["ok"] or unit not in state["active"]:
             return ProofResult(proved=False, method="", error="no proved spec of the function to start from")
         tactic = (f"lss_spec_form\n  try subst_vars{unfold_constants(g, [unit])}\n  step*{AENEAS_SPLIT}{AENEAS_VALUES}"
-                  f"\n  {AENEAS_CLOSE}")
+                  f"\n  {READS}\n  {AENEAS_CLOSE}")
         heartbeats = _lss_config.proof_cfg()["aeneas_heartbeats"]
         server = _lean_server.get_server(_lss_config.project_dir("aeneas"))
         r = server.check(proof_check_call(f"theorem _aeneas_o : {candidate_stmt} := by\n  {tactic}", "_aeneas_o",

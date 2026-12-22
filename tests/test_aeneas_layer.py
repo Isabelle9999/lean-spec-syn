@@ -268,6 +268,20 @@ theorem t_read_bridge (pe_dst : Std.Array U16 256#usize) (iter : core.ops.range.
           r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or "")),
           ((r.stdout or "") + (r.stderr or ""))[:400])
 
+    # a step lemma's result over every index, stated on array reads `r[j]!`, and a goal at one
+    # index that needs arithmetic (simp_all alone does not close it): the own-spec route puts
+    # reads in one form, goal and hypotheses alike, before AENEAS_CLOSE
+    r = run("one read form", f"""
+theorem t_one_read_form (r s : Std.Array U16 256#usize) (x : Nat) (hx : x < 256)
+    (H : ∀ j < 256, (r[j]!).val = (s[j]!).val * 1353 * 169 % 3329) :
+    (r[x]!).val = (s[x]!).val * 2285 % 3329 := by
+  {lean.READS}
+  {lean.AENEAS_CLOSE}
+""")
+    check("a fact over every index closes a goal at one index once reads are in one form",
+          r.rc == 0 and not lean._errors((r.stdout or "") + (r.stderr or "")),
+          ((r.stdout or "") + (r.stderr or ""))[:400])
+
     # the shapes SymCrypt's mont_mul leaves: a masked value times a constant, with the
     # mask in the goal or, as step* leaves it, in an assumption on values; and a
     # product of two bounded values
