@@ -1166,6 +1166,14 @@ ADD_LOOP = ("∀ (iter : core.ops.range.Range Std.Usize) (pe_src2 : Array Std.U1
             "pe_dst[j]!.val < 3329 ∧ pe_src2[j]!.val < 3329) → mlkem.ntt.poly_element_add_in_place_loop iter pe_src2 "
             "pe_dst ⦃ r => ∀ j : Nat, j < 256 → r[j]!.val = (if iter.start.val ≤ j ∧ j < iter.end.val then "
             "(pe_dst[j]!.val + pe_src2[j]!.val) % 3329 else pe_dst[j]!.val) ⦄")
+ADD_LOOP_EMPTY = ("∀ (iter : core.ops.range.Range Std.Usize) (pe_src2 : Array Std.U16 256#usize) "
+                  "(pe_dst : Array Std.U16 256#usize), iter.end.val ≤ iter.start.val → "
+                  "mlkem.ntt.poly_element_add_in_place_loop iter pe_src2 pe_dst ⦃ r => r = pe_dst ⦄")
+ADD_LOOP_PROCESSED = ("∀ (iter : core.ops.range.Range Std.Usize) (pe_src2 : Array Std.U16 256#usize) "
+                      "(pe_dst : Array Std.U16 256#usize), iter.end.val ≤ 256 → (∀ j : Nat, iter.start.val ≤ j → "
+                      "j < iter.end.val → pe_dst[j]!.val < 3329 ∧ pe_src2[j]!.val < 3329) → "
+                      "mlkem.ntt.poly_element_add_in_place_loop iter pe_src2 pe_dst ⦃ r => ∀ j : Nat, "
+                      "iter.start.val ≤ j → j < iter.end.val → r[j]!.val = (pe_dst[j]!.val + pe_src2[j]!.val) % 3329 ⦄")
 LANE4_LOOP = ("∀ (iter : core.ops.range.Range Std.Usize) (self : sha3.keccak4x.Lane4) (other : sha3.keccak4x.Lane4) "
               "(r : Array Std.U64 4#usize), iter.end.val = 4 → iter.start.val ≤ 4 → sha3.keccak4x.Lane4.{f}_loop iter self "
               "other r ⦃ r' => ∀ (j : Nat), j < 4 → r'[j]! = (if j < iter.start.val then r[j]! else {op}) ⦄")
@@ -1214,6 +1222,15 @@ def run_full_symcrypt(checker):
     pr = checker.try_rec_loop(ADD_LOOP, "mlkem.ntt.poly_element_add_in_place_loop", SYMCRYPT)
     check("a loop that stores a cast of its callee's result proves its value spec (the cast-in-range lemma on, "
           "1000000 heartbeats, reads bridged)", pr.proved and pr.method == "aeneas:r", pr.error[:400])
+    unit = "mlkem.ntt.poly_element_add_in_place_loop"
+    pr = checker.try_aeneas(ADD_LOOP_EMPTY, unit, SYMCRYPT)
+    active = checker._aeneas_env_for(SYMCRYPT)["active"]
+    act = next((v for k, v in active.items() if k.endswith(unit)), "")
+    check("the loop's empty-range spec, with fewer hypotheses, is merged with its value spec, not put in its place",
+          pr.proved and act.endswith(".comb"), f"{pr.method} {pr.error[:200]} active={act}")
+    pr = checker.try_aeneas_own(ADD_LOOP_PROCESSED, unit, SYMCRYPT)
+    check("a narrower spec of the loop then follows from its proved ones, through the merged step lemma",
+          pr.proved and pr.method == "aeneas:o", pr.error[:400])
     for f, op in (("andnot", "(~~~ self[j]!) &&& other[j]!"), ("xor", "self[j]! ^^^ other[j]!")):
         pr = checker.try_rec_loop(LANE4_LOOP.format(f=f, op=op), f"sha3.keccak4x.Lane4.{f}_loop", SYMCRYPT)
         check(f"a loop Aeneas wrote as a recursive function ({f}_loop) is proved as a recursive theorem, "

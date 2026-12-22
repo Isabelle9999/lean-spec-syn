@@ -208,6 +208,11 @@ ORDER_PAIR_GOAL = "forall (p : records.Pair), exists r, records.order_pair p = o
 SWAP_HOARE = "forall (p : records.Pair), records.swap p ⦃ r => r.first = p.second ∧ r.second = p.first ⦄"
 SWAP_HOARE_HALF1 = "forall (p : records.Pair), records.swap p ⦃ r => r.first = p.second ⦄"
 SWAP_HOARE_HALF2 = "forall (p : records.Pair), records.swap p ⦃ r => r.second = p.first ⦄"
+# a spec with fewer binders that says nothing (an empty loop's, in spirit) and one with more that
+# says what a caller needs
+SWAP_HOARE_WEAK = "forall (p : records.Pair), records.swap p ⦃ _ => True ⦄"
+SWAP_HOARE_HYP = ("forall (p : records.Pair) (h : p.first = p.first), "
+                  "records.swap p ⦃ r => r.first = p.second ∧ r.second = p.first ⦄")
 
 
 def _parse_steps(text):
@@ -457,8 +462,8 @@ theorem order_pair_both_halves : {ORDER_PAIR_GOAL} := by
     check("swap halves: LSS_STEP reports combined",
           any(s.get("action") == "combined" for s in steps), str(steps))
 
-    # different binders, both orders: the spec with fewer binders stays the active
-    # @[step] lemma either way (ties keep the old one), and LSS_STEP says so.
+    # different binders, both orders: the two are merged into one active @[step] lemma
+    # (each spec's result under its own hypotheses), and LSS_STEP says so.
     r = run("different binders: fewer first, then more", f"""
 theorem swap_fewer_a : {SWAP_EX} := by
   lss_spec_form
@@ -477,12 +482,13 @@ theorem order_pair_fewer_then_more : {ORDER_PAIR_GOAL} := by
   lss_spec_form
   unfold records.order_pair
   step*
+  {lean.AENEAS_CLOSE}
 """)
     check("different binders (fewer, more): caller still proves", r.rc == 0, (r.stderr or "")[:300])
     steps = _parse_steps(r.stderr)
-    check("different binders (fewer, more): LSS_STEP keeps the fewer-binder lemma active",
-          any(s.get("action") == "kept_old" and s.get("active") == "swap_fewer_a.step" for s in steps),
-          str(steps))
+    check("different binders (fewer, more): LSS_STEP reports the two merged, the merged lemma active",
+          any(s.get("action") == "merged" and s.get("active") == "swap_more_a.comb"
+              and s.get("replaced") == "swap_fewer_a.step" for s in steps), str(steps))
 
     r = run("different binders: more first, then fewer", f"""
 theorem swap_more_b : {SWAP_DIFF_BINDER} := by
@@ -502,12 +508,32 @@ theorem order_pair_more_then_fewer : {ORDER_PAIR_GOAL} := by
   lss_spec_form
   unfold records.order_pair
   step*
+  {lean.AENEAS_CLOSE}
 """)
     check("different binders (more, fewer): caller still proves", r.rc == 0, (r.stderr or "")[:300])
     steps = _parse_steps(r.stderr)
-    check("different binders (more, fewer): LSS_STEP activates the fewer-binder lemma",
-          any(s.get("action") == "kept_new" and s.get("active") == "swap_fewer_b.step" for s in steps),
-          str(steps))
+    check("different binders (more, fewer): LSS_STEP reports the two merged, the merged lemma active",
+          any(s.get("action") == "merged" and s.get("active") == "swap_fewer_b.comb"
+              and s.get("replaced") == "swap_more_b.step" for s in steps), str(steps))
+
+    # the case the merge is for: a spec with fewer binders that says nothing would win the
+    # old rule (fewer binders stays active) over the one a caller needs, in either order
+    for order, (a, b) in (("weak first", ("weak", "hyp")), ("strong first", ("hyp", "weak"))):
+        thm = {"weak": ("swap_w", SWAP_HOARE_WEAK, ""), "hyp": ("swap_h", SWAP_HOARE_HYP, "  intro p h\n")}
+        text = "".join(f"theorem {thm[k][0]}_{i} : {thm[k][1]} := by\n{thm[k][2]}  lss_spec_form\n"
+                       f"  unfold records.swap\n  step*\nlss_register_step {thm[k][0]}_{i}\n\n"
+                       for i, k in enumerate((a, b)))
+        r = run(f"a weak spec with fewer binders, {order}", text + f"""
+theorem order_pair_{a}_{b} : {ORDER_PAIR_GOAL} := by
+  lss_spec_form
+  unfold records.order_pair
+  step*
+  {lean.AENEAS_CLOSE}
+""")
+        steps = _parse_steps(r.stderr)
+        check(f"a spec with fewer binders that says nothing does not displace the one a caller needs ({order}): "
+              "merged, and the caller proves", r.rc == 0 and any(s.get("action") == "merged" for s in steps),
+              (r.stderr or "")[:400] + str(steps))
 
     r = run("multiple specs, weak then strong", f"""
 theorem swap_weak_t3b : {SWAP_EX_TRUE} := by
