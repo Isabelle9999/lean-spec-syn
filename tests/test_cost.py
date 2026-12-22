@@ -686,6 +686,9 @@ def run_static_rec_loop():
     check("the closers read l[i] as l[i]! and keep the getD and getElem!_pos rewrites off",
           "simp_lists [*]" in first and "(agrind; done)" in first and "-List.getElem!_eq_getElem?_getD" in first
           and "-getElem!_pos" in first and "all_goals (try simp)" not in first, first[-600:])
+    check("every loop proof is checked in a section that turns on the cast-in-range step lemma",
+          all(c.startswith("section\nattribute [local step] Aeneas.Std.UScalar.cast_inBounds_spec\n")
+              and c.rstrip().endswith("\nend") for c in sent), first[:200])
     ends = [c.rsplit(":= by", 1)[-1].split("\ntermination_by", 1)[-1] if "termination_by" in c else "" for c in sent]
     check("each measure is tried with scalar_decr_tac, then agrind, then Lean finds one; both shapes",
           len(sent) == 2 * (2 * 2 + 1) and ends[0].startswith(" iter.end.val - iter.start.val\ndecreasing_by all_goals scalar_decr_tac")
@@ -702,6 +705,12 @@ def run_static_rec_loop():
           pr.proved and pr.method == "aeneas:r" and "theorem lss_admitted_0 (iter : core.ops.range.Range Std.Usize)" in admit
           and "termination_by iter.end.val - iter.start.val" in admit and "lss_register_step lss_admitted_0" in admit
           and state["admitted"] and state["admitted"][0][1] == stmt, admit[:300])
+    check("a proof that is not the loop route's is checked as it is, no section, no cast lemma",
+          lean._loop_scope("lss_spec_form\n  step*", "X") == "X")
+    check("its admission (and so its replay) checks it in the same section; the step lemma is registered "
+          "after the section ends, so the cast lemma stays local",
+          admit.startswith("section\nattribute [local step] Aeneas.Std.UScalar.cast_inBounds_spec\n")
+          and admit.index("\nend\n") < admit.index("lss_register_step lss_admitted_0"), admit[:300])
 
     def wins_bare(code):  # Lean finds the termination itself: no termination_by
         if "name:lss_admitted_0 " in code:

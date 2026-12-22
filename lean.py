@@ -349,6 +349,21 @@ _GETELEM = "-List.getElem!_eq_getElem?_getD, -getElem!_pos, List.Inhabited_getEl
 LOOP_CLOSE = ("all_goals (try simp only [List.Inhabited_getElem_eq_getElem!, Aeneas.Std.Array.getElem!_Nat_eq] at *)\n  "
               "all_goals (try simp_lists [*])\n  all_goals (try split_conjs)\n  all_goals first | (agrind; done) "
               f"| (grind; done) | (scalar_tac; done) | (simp_all [{_GETELEM}]; done)")
+# a cast whose value fits keeps that value through step*: Aeneas leaves
+# UScalar.cast_inBounds_spec out of the step set (Std/Scalar/Casts.lean), so step* writes a
+# loop body's `lift (UScalar.cast .U16 x)` as a bare cast and a value spec of the loop has
+# nothing to close on. SymCrypt's own proofs turn it on locally (`attribute [local step]`),
+# as the loop route does around every command that checks one of its proofs
+LOOP_STEPS = "attribute [local step] Aeneas.Std.UScalar.cast_inBounds_spec"
+
+
+def _loop_scope(tactic, text):
+    """`text`, the commands that check a proof by `tactic`, inside a section with the loop
+    route's local step lemmas when `tactic` is the loop route's (its proof, admission and
+    replay alike); `text` as it is otherwise."""
+    return f"section\n{LOOP_STEPS}\n{text}\nend\n" if _rec_form(tactic) else text
+
+
 # what a recursive call's measure drops by, tried in this order (SymCrypt's own loop proofs:
 # scalar_decr_tac 33 times, agrind 9); none means Lean's own decreasing_by
 DECREASING = ("\ndecreasing_by all_goals scalar_decr_tac", "\ndecreasing_by all_goals (decreasing_by_preprocess; agrind)")
@@ -1029,8 +1044,8 @@ class LeanChecker:
         if _rec_form(tactic):  # a recursive theorem (try_rec_loop): its binders before the colon
             binders, rest, _ = stmt_binders(stmt)
             head = f"theorem {name} {' '.join(f'({n} : {t})' for n, t in binders)} : {rest}"
-        text = (hide + proof_check_call(f"{head} := by\n  {tactic}", name, heartbeats) +
-                restore + f"\nlss_register_step {name}")
+        text = (_loop_scope(tactic, hide + proof_check_call(f"{head} := by\n  {tactic}", name, heartbeats) + restore)
+                + f"\nlss_register_step {name}")
         r = server.check(text, timeout=timeout, env=state["env"])
         self.lean_calls += 1
         combined = (r.stdout or "") + (r.stderr or "")
@@ -1279,8 +1294,9 @@ class LeanChecker:
         last = ""
         for shape in shapes:
             for end in ends:
-                r = server.check(hide + proof_check_call(f"theorem _aeneas_r {head} : {rest} := by\n  {shape}{end}",
-                                                         "_aeneas_r", heartbeats), timeout=timeout, env=state["env"])
+                r = server.check(_loop_scope(shape, hide + proof_check_call(
+                    f"theorem _aeneas_r {head} : {rest} := by\n  {shape}{end}", "_aeneas_r", heartbeats)),
+                    timeout=timeout, env=state["env"])
                 self.lean_calls += 1
                 v = parse_proof_verdicts((r.stdout or "") + (r.stderr or "")).get("_aeneas_r") or {}
                 events.emit("attempt", unit=func_name, candidate_id=candidate_id, label="r", stage=v.get("stage"),
