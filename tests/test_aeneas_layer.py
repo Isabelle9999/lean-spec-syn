@@ -940,12 +940,12 @@ def run_static_goal_proofs():
     specs, checker, llm = run(["sorry", "omega", "rfl"], Checker())
     check("a script with sorry never reaches Lean, and costs its round",
           [s for _, _, _, s in checker.tried] == ["omega", "rfl"], str(checker.tried))
-    specs, checker, llm = run(["omega"] + ["simp"] * 3 + ["theorem t1_g : forall n, f (n + 1) = f (n + 1) := sorry"] + ["simp"] * 9,
+    specs, checker, llm = run(["omega"] + ["simp"] * 2 + ["theorem t1_g : forall n, f (n + 1) = f (n + 1) := sorry"] + ["simp"] * 9,
                               Checker())
     repair = [p for p in llm.prompts if "no tactic script closed" in p]
-    check("a goal no script closes in its rounds stops the spec there: no proof is assembled",
+    check("a goal no script closes in its two rounds (goal_rounds) stops the spec there: no proof is assembled",
           not checker.whole[:1] and specs[0]["status"] == "unproved"
-          and [i for _, i, _, _ in checker.tried[:4]] == [0, 1, 1, 1], f"{checker.tried} {checker.whole}"[:300])
+          and [i for _, i, _, _ in checker.tried[:4]] == [0, 1, 1, 0], f"{checker.tried} {checker.whole}"[:300])
     check("the goal it stopped at goes back to the statement's writer once, and the fix is a new candidate",
           len(repair) == 1 and "⊢ y = y" in repair[0] and [s["name"] for s in specs] == ["t1", "t1_g"]
           and specs[1].get("_g_repaired"), f"{[s['name'] for s in specs]} {len(repair)}")
