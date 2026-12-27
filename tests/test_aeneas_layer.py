@@ -953,6 +953,44 @@ def run_static_goal_proofs():
     check("a goal that asks for a value, not a fact, costs no script: the route itself broke",
           not [p for p in llm.prompts if "goal left open" in p] and not checker.tried, str(checker.tried))
 
+    class Ordered(Checker):
+        """t1 leaves the two goals; t2 proves at once; the own-spec pass proves t1 only if `own` is set."""
+
+        def __init__(self, log, own=False):
+            super().__init__()
+            self.log, self.own = log, own
+
+        def try_aeneas(self, stmt, func, project_dir, candidate_id=None):
+            self.log.append(("aeneas", candidate_id))
+            return (lean.ProofResult(proved=True, method="aeneas:a", error="") if candidate_id == "t2"
+                    else super().try_aeneas(stmt, func, project_dir, candidate_id))
+
+        def try_aeneas_own(self, stmt, func, project_dir, candidate_id=None):
+            self.log.append(("own", candidate_id))
+            return lean.ProofResult(proved=self.own, method="aeneas:o" if self.own else "", error="")
+
+    for own in (False, True):
+        log = []
+        llm = LLM(["omega", "rfl"])
+        llm._ask = lambda prompt, llm=llm: (log.append(("llm", "goal" if "goal left open" in prompt else "other")),
+                                            LLM._ask(llm, prompt))[1]
+        old = callgraph.for_project
+        callgraph.for_project = lambda p: _FakeGraph()  # type: ignore[assignment]
+        try:
+            specs = synth.validate([_spec("f"), dict(_spec("f"), name="t2", stmt="forall n, f (n + 0) = f (n + 0)")],
+                                   "import Aeneas\nimport C.Code.Funs\n", [], Ordered(log, own), llm=llm,
+                                   func_name="f", project_dir="/p", source="rust-aeneas")
+        finally:
+            callgraph.for_project = old
+        goal_at = next((i for i, e in enumerate(log) if e == ("llm", "goal")), len(log))
+        if not own:
+            check("goal scripts wait until every candidate has had the cheap routes and the own-spec pass",
+                  log.index(("aeneas", "t2")) < goal_at and log.index(("own", "t1")) < goal_at
+                  and [s["status"] for s in specs] == ["proved", "proved"], f"{log} {[s['status'] for s in specs]}")
+        else:
+            check("a spec the own-spec pass proves gets no goal script",
+                  goal_at == len(log) and specs[0]["method"] == "aeneas:o", f"{log} {specs[0]}"[:300])
+
 
 def run_static_last_round():
     print("=== static: the last generation round ===")
