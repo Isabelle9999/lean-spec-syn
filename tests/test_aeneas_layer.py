@@ -991,6 +991,35 @@ def run_static_goal_proofs():
             check("a spec the own-spec pass proves gets no goal script",
                   goal_at == len(log) and specs[0]["method"] == "aeneas:o", f"{log} {specs[0]}"[:300])
 
+    class AfterGoals(Ordered):
+        """t2 fails with no goal left; the own-spec pass proves it only once a goal script has proved t1."""
+
+        def try_aeneas(self, stmt, func, project_dir, candidate_id=None):
+            self.log.append(("aeneas", candidate_id))
+            return (lean.ProofResult(proved=False, method="", error="") if candidate_id == "t2"
+                    else Checker.try_aeneas(self, stmt, func, project_dir, candidate_id))
+
+        def try_aeneas_own(self, stmt, func, project_dir, candidate_id=None):
+            self.log.append(("own", candidate_id))
+            ok = candidate_id == "t2" and ("llm", "goal") in self.log
+            return lean.ProofResult(proved=ok, method="aeneas:o" if ok else "", error="")
+
+    log = []
+    llm = LLM(["omega", "rfl"])
+    llm._ask = lambda prompt, llm=llm: (log.append(("llm", "goal" if "goal left open" in prompt else "other")),
+                                        LLM._ask(llm, prompt))[1]
+    old = callgraph.for_project
+    callgraph.for_project = lambda p: _FakeGraph()  # type: ignore[assignment]
+    try:
+        specs = synth.validate([_spec("f"), dict(_spec("f"), name="t2", stmt="forall n, f (n + 0) = f (n + 0)")],
+                               "import Aeneas\nimport C.Code.Funs\n", [], AfterGoals(log), llm=llm,
+                               func_name="f", project_dir="/p", source="rust-aeneas")
+    finally:
+        callgraph.for_project = old
+    check("a spec a goal script proves gives the own-spec pass another try at the rest",
+          [(s["status"], s["method"]) for s in specs] == [("proved", "aeneas:goals"), ("proved", "aeneas:o")],
+          f"{log} {[(s['status'], s['method']) for s in specs]}"[:300])
+
 
 def run_static_last_round():
     print("=== static: the last generation round ===")

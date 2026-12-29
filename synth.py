@@ -1844,10 +1844,12 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                 spec["status"] = "unproved"
                 _verdict(spec, status="unproved", method="")  # the statement is kept for replaying closers
 
-        # a spec proved later in the pass may give an earlier, unproved spec of the same
-        # function (lean.try_aeneas_own: a point spec from the general one): once more each
-        if source == "rust-aeneas" and _lss_config.proof_cfg()["aeneas_layer"] \
-                and any(sp["status"] == "proved" for sp in specs):
+        def own_pass():
+            # a spec proved later in the pass may give an earlier, unproved spec of the same
+            # function (lean.try_aeneas_own: a point spec from the general one): once more each
+            if not (source == "rust-aeneas" and _lss_config.proof_cfg()["aeneas_layer"]
+                    and any(sp["status"] == "proved" for sp in specs)):
+                return
             for spec in specs:
                 if spec["status"] != "unproved":
                     continue
@@ -1860,7 +1862,10 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                             print(f"  [g4] {spec['name']}: proved (aeneas) from the function's own spec")
                         _verdict(spec, status="proved", method=pr.method)
 
+        own_pass()
+
         # the goal scripts, last: a spec the own-spec pass proved needs none
+        goal_proved = False
         for spec, goals in deferred:
             if spec["status"] == "proved":
                 continue
@@ -1872,6 +1877,7 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                     if verbose:
                         print(f"  [g4] {spec['name']}: proved (aeneas) by {pg.method}")
                     _verdict(spec, status="proved", method=pg.method)
+                    goal_proved = True
                     continue
                 if stuck and not spec.get("_g_repaired"):
                     # a goal no script closed: often a statement too weak to prove as it
@@ -1897,6 +1903,8 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                 if verbose:
                     print(f"  [g4] {spec['name']}: the goal scripts failed, unproved")
                 _verdict(spec, status="unproved", method="")
+        if goal_proved:
+            own_pass()  # a spec a goal script proved may give one the first pass could not
 
     # pbt: final check for unproved specs
     for spec in specs:
