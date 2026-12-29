@@ -1583,10 +1583,15 @@ def rust_helpers(preamble, stmt):
     return "\n\n".join(out), rename(stmt)
 
 
-def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=None, verbose=False, debug_dir=None, project_dir=None, func_source=None, source=None):
+def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=None, verbose=False, debug_dir=None, project_dir=None, func_source=None, source=None, _seen=None):
     func = func_name or _func_name(lean_code)
 
-    processed_stmts = set()
+    processed_stmts = set() if _seen is None else _seen
+    # rust specs the Aeneas layer left with open goals: their goal scripts wait until every
+    # candidate has had the cheap routes (on the pilots the scripts took about 70% of the LLM
+    # spend for about 5% of the proofs, and five functions ran out of time inside one
+    # candidate's scripts, their other candidates never tried)
+    deferred, repairs = [], []
 
     with events.context(stage="validate", source=source or "lean-native"):
         for spec_idx, spec in enumerate(specs):
@@ -1773,11 +1778,6 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                     pr0 = lean_checker.try_aeneas(spec["stmt"], func, project_dir, candidate_id=spec["name"])
                     if not pr0.proved and llm:
                         pr0 = _loop_proof(spec, func, project_dir, llm, lean_checker) or pr0
-                    stuck = None
-                    if not pr0.proved and llm and pr0.open_goals:
-                        pg, stuck = _goal_proofs(spec, func, project_dir, llm, lean_checker, pr0.open_goals,
-                                                 func_source or lean_code)
-                        pr0 = pg or pr0
                     if pr0.blamed_callees:
                         spec["blamed_callees"] = pr0.blamed_callees
                     if pr0.proved:
@@ -1794,30 +1794,12 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                     # the general layers below are built for pure Lean code: on the SymCrypt
                     # pilot they proved 1 of 169 Rust specs in 1,312 Lean calls (3,000 s),
                     # the Aeneas layer the other 168, so a Rust spec stops here
-                    if stuck and llm and not spec.get("_g_repaired"):
-                        # a goal no script closed: often a statement too weak to prove as it
-                        # stands (a loop's spec that does not carry through every iteration, a
-                        # precondition it lacks, a callee fact its spec does not give). the
-                        # statement's writer sees where the proof stops, once, and its fix is
-                        # a new candidate through every gate
-                        fixed = llm._ask(
-                            f"This Lean 4 theorem about a Rust function (translated by Aeneas) is not proved:\n"
-                            f"  theorem {spec['name']} : {spec['stmt']}\n\n"
-                            f"The proof stops at this goal, which no tactic script closed:\n{stuck[-3000:]}\n\n"
-                            f"Function it is about:\n{func_source if func_source else lean_code}\n\n"
-                            "The goal may be false as the theorem stands: a loop's spec that does not carry through "
-                            "every iteration, a precondition the theorem lacks, or a fact about a callee its spec "
-                            "does not give. Fix the statement so it is true, provable, and still says what the "
-                            "function computes.\n"
-                            "Return ONLY the fixed theorem line: theorem name : fixed_statement := sorry")
-                        fm = theorems(fixed)
-                        if fm:
-                            specs.append({"name": spec["name"] + "_g", "stmt": fm[0][1],
-                                          "preamble": spec.get("preamble", ""), "helpers": spec.get("helpers", ""),
-                                          "_g_repaired": True})
+                    spec["status"] = "unproved"
+                    if llm and pr0.open_goals:
+                        deferred.append((spec, pr0.open_goals))  # its verdict comes with its goal scripts
+                        continue
                     if verbose:
                         print(f"  [g4] {spec['name']}: the Aeneas layer failed, unproved")
-                    spec["status"] = "unproved"
                     _verdict(spec, status="unproved", method="")
                     continue
 
@@ -1862,10 +1844,12 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                 spec["status"] = "unproved"
                 _verdict(spec, status="unproved", method="")  # the statement is kept for replaying closers
 
-        # a spec proved later in the pass may give an earlier, unproved spec of the same
-        # function (lean.try_aeneas_own: a point spec from the general one): once more each
-        if source == "rust-aeneas" and _lss_config.proof_cfg()["aeneas_layer"] \
-                and any(sp["status"] == "proved" for sp in specs):
+        def own_pass():
+            # a spec proved later in the pass may give an earlier, unproved spec of the same
+            # function (lean.try_aeneas_own: a point spec from the general one): once more each
+            if not (source == "rust-aeneas" and _lss_config.proof_cfg()["aeneas_layer"]
+                    and any(sp["status"] == "proved" for sp in specs)):
+                return
             for spec in specs:
                 if spec["status"] != "unproved":
                     continue
@@ -1877,6 +1861,50 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
                         if verbose:
                             print(f"  [g4] {spec['name']}: proved (aeneas) from the function's own spec")
                         _verdict(spec, status="proved", method=pr.method)
+
+        own_pass()
+
+        # the goal scripts, last: a spec the own-spec pass proved needs none
+        goal_proved = False
+        for spec, goals in deferred:
+            if spec["status"] == "proved":
+                continue
+            with events.context(candidate_id=spec["name"]):
+                pg, stuck = _goal_proofs(spec, func, project_dir, llm, lean_checker, goals, func_source or lean_code)
+                if pg:
+                    spec.update(status="proved", method=pg.method, proof=pg.proof_text, axioms=pg.axioms,
+                                modular=pg.modular, needs_callee_body=pg.needs_callee_body)
+                    if verbose:
+                        print(f"  [g4] {spec['name']}: proved (aeneas) by {pg.method}")
+                    _verdict(spec, status="proved", method=pg.method)
+                    goal_proved = True
+                    continue
+                if stuck and not spec.get("_g_repaired"):
+                    # a goal no script closed: often a statement too weak to prove as it
+                    # stands (a loop's spec that does not carry through every iteration, a
+                    # precondition it lacks, a callee fact its spec does not give). the
+                    # statement's writer sees where the proof stops, once, and its fix is
+                    # a new candidate through every gate
+                    fixed = llm._ask(
+                        f"This Lean 4 theorem about a Rust function (translated by Aeneas) is not proved:\n"
+                        f"  theorem {spec['name']} : {spec['stmt']}\n\n"
+                        f"The proof stops at this goal, which no tactic script closed:\n{stuck[-3000:]}\n\n"
+                        f"Function it is about:\n{func_source if func_source else lean_code}\n\n"
+                        "The goal may be false as the theorem stands: a loop's spec that does not carry through "
+                        "every iteration, a precondition the theorem lacks, or a fact about a callee its spec "
+                        "does not give. Fix the statement so it is true, provable, and still says what the "
+                        "function computes.\n"
+                        "Return ONLY the fixed theorem line: theorem name : fixed_statement := sorry")
+                    fm = theorems(fixed)
+                    if fm:
+                        repairs.append({"name": spec["name"] + "_g", "stmt": fm[0][1],
+                                        "preamble": spec.get("preamble", ""), "helpers": spec.get("helpers", ""),
+                                        "_g_repaired": True})
+                if verbose:
+                    print(f"  [g4] {spec['name']}: the goal scripts failed, unproved")
+                _verdict(spec, status="unproved", method="")
+        if goal_proved:
+            own_pass()  # a spec a goal script proved may give one the first pass could not
 
     # pbt: final check for unproved specs
     for spec in specs:
@@ -1895,6 +1923,10 @@ def validate(specs, lean_code, test_inputs, lean_checker, llm=None, func_name=No
         elif verbose:
             print(f"  [pbt] {spec['name']}: pass")
 
+    if repairs:  # a goal-script repair is a new candidate: every route again, cheap ones first
+        specs.extend(validate(repairs, lean_code, test_inputs, lean_checker, llm=llm, func_name=func_name,
+                              verbose=verbose, debug_dir=debug_dir, project_dir=project_dir,
+                              func_source=func_source, source=source, _seen=processed_stmts))
     return specs
 
 

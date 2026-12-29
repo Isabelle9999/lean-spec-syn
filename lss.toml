@@ -72,6 +72,10 @@ split_seconds = 180
 # maxHeartbeats, set on every attempt so a failing tactic stops inside Lean and the
 # rest of its batch still gets a verdict
 tactic_heartbeats = 200000
+# rounds a goal left open after step* gets for its tactic script, each after Lean's error
+# on the last: on the two SymCrypt and Aeneas-suite pilots a third round closed 1 of 164
+# goals that two did not
+goal_rounds = 2
 
 [bench]
 # the Aeneas-translated crates the dev and test sets come from (FeatureSuite stays

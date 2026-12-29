@@ -940,18 +940,85 @@ def run_static_goal_proofs():
     specs, checker, llm = run(["sorry", "omega", "rfl"], Checker())
     check("a script with sorry never reaches Lean, and costs its round",
           [s for _, _, _, s in checker.tried] == ["omega", "rfl"], str(checker.tried))
-    specs, checker, llm = run(["omega"] + ["simp"] * 3 + ["theorem t1_g : forall n, f (n + 1) = f (n + 1) := sorry"] + ["simp"] * 9,
+    specs, checker, llm = run(["omega"] + ["simp"] * 2 + ["theorem t1_g : forall n, f (n + 1) = f (n + 1) := sorry"] + ["simp"] * 9,
                               Checker())
     repair = [p for p in llm.prompts if "no tactic script closed" in p]
-    check("a goal no script closes in its rounds stops the spec there: no proof is assembled",
+    check("a goal no script closes in its two rounds (goal_rounds) stops the spec there: no proof is assembled",
           not checker.whole[:1] and specs[0]["status"] == "unproved"
-          and [i for _, i, _, _ in checker.tried[:4]] == [0, 1, 1, 1], f"{checker.tried} {checker.whole}"[:300])
+          and [i for _, i, _, _ in checker.tried[:4]] == [0, 1, 1, 0], f"{checker.tried} {checker.whole}"[:300])
     check("the goal it stopped at goes back to the statement's writer once, and the fix is a new candidate",
           len(repair) == 1 and "⊢ y = y" in repair[0] and [s["name"] for s in specs] == ["t1", "t1_g"]
           and specs[1].get("_g_repaired"), f"{[s['name'] for s in specs]} {len(repair)}")
     specs, checker, llm = run(["omega"], Checker(left=[goals[0], {"head": "?", "prop": False, "text": "⊢ Nat"}]))
     check("a goal that asks for a value, not a fact, costs no script: the route itself broke",
           not [p for p in llm.prompts if "goal left open" in p] and not checker.tried, str(checker.tried))
+
+    class Ordered(Checker):
+        """t1 leaves the two goals; t2 proves at once; the own-spec pass proves t1 only if `own` is set."""
+
+        def __init__(self, log, own=False):
+            super().__init__()
+            self.log, self.own = log, own
+
+        def try_aeneas(self, stmt, func, project_dir, candidate_id=None):
+            self.log.append(("aeneas", candidate_id))
+            return (lean.ProofResult(proved=True, method="aeneas:a", error="") if candidate_id == "t2"
+                    else super().try_aeneas(stmt, func, project_dir, candidate_id))
+
+        def try_aeneas_own(self, stmt, func, project_dir, candidate_id=None):
+            self.log.append(("own", candidate_id))
+            return lean.ProofResult(proved=self.own, method="aeneas:o" if self.own else "", error="")
+
+    for own in (False, True):
+        log = []
+        llm = LLM(["omega", "rfl"])
+        llm._ask = lambda prompt, llm=llm: (log.append(("llm", "goal" if "goal left open" in prompt else "other")),
+                                            LLM._ask(llm, prompt))[1]
+        old = callgraph.for_project
+        callgraph.for_project = lambda p: _FakeGraph()  # type: ignore[assignment]
+        try:
+            specs = synth.validate([_spec("f"), dict(_spec("f"), name="t2", stmt="forall n, f (n + 0) = f (n + 0)")],
+                                   "import Aeneas\nimport C.Code.Funs\n", [], Ordered(log, own), llm=llm,
+                                   func_name="f", project_dir="/p", source="rust-aeneas")
+        finally:
+            callgraph.for_project = old
+        goal_at = next((i for i, e in enumerate(log) if e == ("llm", "goal")), len(log))
+        if not own:
+            check("goal scripts wait until every candidate has had the cheap routes and the own-spec pass",
+                  log.index(("aeneas", "t2")) < goal_at and log.index(("own", "t1")) < goal_at
+                  and [s["status"] for s in specs] == ["proved", "proved"], f"{log} {[s['status'] for s in specs]}")
+        else:
+            check("a spec the own-spec pass proves gets no goal script",
+                  goal_at == len(log) and specs[0]["method"] == "aeneas:o", f"{log} {specs[0]}"[:300])
+
+    class AfterGoals(Ordered):
+        """t2 fails with no goal left; the own-spec pass proves it only once a goal script has proved t1."""
+
+        def try_aeneas(self, stmt, func, project_dir, candidate_id=None):
+            self.log.append(("aeneas", candidate_id))
+            return (lean.ProofResult(proved=False, method="", error="") if candidate_id == "t2"
+                    else Checker.try_aeneas(self, stmt, func, project_dir, candidate_id))
+
+        def try_aeneas_own(self, stmt, func, project_dir, candidate_id=None):
+            self.log.append(("own", candidate_id))
+            ok = candidate_id == "t2" and ("llm", "goal") in self.log
+            return lean.ProofResult(proved=ok, method="aeneas:o" if ok else "", error="")
+
+    log = []
+    llm = LLM(["omega", "rfl"])
+    llm._ask = lambda prompt, llm=llm: (log.append(("llm", "goal" if "goal left open" in prompt else "other")),
+                                        LLM._ask(llm, prompt))[1]
+    old = callgraph.for_project
+    callgraph.for_project = lambda p: _FakeGraph()  # type: ignore[assignment]
+    try:
+        specs = synth.validate([_spec("f"), dict(_spec("f"), name="t2", stmt="forall n, f (n + 0) = f (n + 0)")],
+                               "import Aeneas\nimport C.Code.Funs\n", [], AfterGoals(log), llm=llm,
+                               func_name="f", project_dir="/p", source="rust-aeneas")
+    finally:
+        callgraph.for_project = old
+    check("a spec a goal script proves gives the own-spec pass another try at the rest",
+          [(s["status"], s["method"]) for s in specs] == [("proved", "aeneas:goals"), ("proved", "aeneas:o")],
+          f"{log} {[(s['status'], s['method']) for s in specs]}"[:300])
 
 
 def run_static_last_round():
